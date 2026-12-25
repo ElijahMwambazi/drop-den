@@ -60,9 +60,9 @@ if [ "$want_backend" -eq 1 ]; then
 fi
 
 if [ "$want_frontend" -eq 1 ]; then
-  if [ ! -d "$ROOT/frontend/node_modules" ]; then
-    step "frontend install" frontend yarn install --frozen-lockfile
-  fi
+  # Always sync with the lockfile, as CI does. It is fast when nothing changed, and
+  # skipping it would build against stale dependencies after package.json or yarn.lock change.
+  step "frontend install" frontend yarn install --frozen-lockfile
   step "frontend build" frontend yarn build
 fi
 
