@@ -44,8 +44,10 @@ deps="$(
   printf '%s\n' "$body" "$extras" | tr -d '\r' |
     awk '
       /^#+[[:space:]]/ {
+        # A bare "## Depends on" heading opens a section. Any other heading falls through to the
+        # sentence parser below, so "## Depends on #12" still names its dependency.
         section = (tolower($0) ~ /^#+[[:space:]]+depends on:?[[:space:]]*$/)
-        next
+        if (section) next
       }
       {
         line = $0

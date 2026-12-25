@@ -226,6 +226,27 @@ out="$("$HERE/issue-deps.sh" 14)"
 rc=$?
 check "dependency headings include all listed issues only" $([ "$rc" -eq 1 ] && has "#3 open" && has "#1 closed" && lacks "#99" && echo 0 || echo 1)
 
+# A heading that carries its dependency on the same line must not be skipped as a plain heading.
+issue 3 open Range
+issue 60 open "Open dependency"
+issue 15 open Headings $'## Depends on #3\n\n### Depends on: #1, #60 (reuse)\n\n## Notes\nSee #99.'
+out="$("$HERE/issue-deps.sh" 15)"
+rc=$?
+check "a heading with its dependency on the same line still counts" $([ "$rc" -eq 1 ] && has "#3 open" && has "#60 open" && has "#1 closed" && lacks "#99" && echo 0 || echo 1)
+cat >"$tmp/queue.md" <<'EOF'
+# Queue
+## Prerequisites
+- #1 First
+## Phase 0
+- #70 Heading dependency
+- #71 Ready
+EOF
+issue 70 open "Heading dependency" $'## Depends on #60'
+issue 71 open "Ready"
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "ship-next holds back an item whose heading names an open dependency" $([ "$rc" -eq 0 ] && has "READY 71" && lacks "READY 70" && echo 0 || echo 1)
+
 echo "ship-next.sh: --check"
 reset_fx
 issue 1 closed "First"
