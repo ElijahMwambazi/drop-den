@@ -9,6 +9,8 @@
 # Prints one line per step. A failing step also prints the tail of its log; full
 # logs are in .claude/out/verify/. Exits non-zero if any step fails, or if the run
 # deleted a tracked file (tests must never touch the repository's own storage).
+# The first and last lines name the exact commit checked and whether the tree was clean,
+# so a PASS can be matched to the commit that gets reviewed and pushed.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +53,13 @@ step() { # step <name> <dir relative to repo root> <command...>
 
 deleted_before="$(cd "$ROOT" && git ls-files --deleted | sort)"
 
-echo "verify: $(cd "$ROOT" && git rev-parse --abbrev-ref HEAD) @ $(cd "$ROOT" && git rev-parse --short HEAD)"
+commit="$(cd "$ROOT" && git rev-parse HEAD)"
+if [ -n "$(cd "$ROOT" && git status --porcelain)" ]; then
+  tree="uncommitted changes"
+else
+  tree="clean tree"
+fi
+echo "verify: $(cd "$ROOT" && git rev-parse --abbrev-ref HEAD) @ $commit ($tree)"
 
 if [ "$want_backend" -eq 1 ]; then
   step "backend fmt" backend cargo fmt --check
@@ -81,8 +89,8 @@ fi
 
 echo
 if [ "${#failed[@]}" -eq 0 ]; then
-  echo "verify: PASS"
+  echo "verify: PASS @ $commit"
 else
-  echo "verify: FAIL (${failed[*]})"
+  echo "verify: FAIL (${failed[*]}) @ $commit"
   exit 1
 fi

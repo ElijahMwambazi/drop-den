@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# One-screen status of a pull request for the review handoff: head commit, CI on that commit, Codex's
+# review state for that commit, unresolved review threads, and the next action. Read-only.
+#
+#   scripts/pr-status.sh <pr-number>
+#
+# Uses only `gh api` (REST), so it works where `gh pr` does not (GraphQL is refused in Claude Code
+# cloud sessions). Review threads come from the cloud-only /ccr/ route; elsewhere they show as
+# "unknown" and the script never reports a PR as clear because of a missing answer.
+#
+# Codex state is read from the summary comment Codex keeps on the PR (the hidden
+# "codex-review-state:v1" marker). That format is observed, not documented: if it cannot be read,
+# the Codex line says "unknown" and the next action is to ask for a review.
+#
+# Exit 0: CI green, Codex completed a review of the CURRENT head with no unresolved findings, and
+#         no review thread is open. This is "no blockers", not approval to merge.
+# Exit 1: anything else (the last line names the next action). Exit 2: bad usage.
+# DROP_DEN_REPO=owner/name overrides the repository taken from the git remote.
+set -uo pipefail
+
+case "${1:-}" in
+  '' | *[!0-9]*)
+    echo "usage: scripts/pr-status.sh <pr-number>" >&2
+    exit 2
+    ;;
+esac
+pr="$1"
+
+repo_path="repos/{owner}/{repo}"
+if [ -n "${DROP_DEN_REPO:-}" ]; then
+  repo_path="repos/$DROP_DEN_REPO"
+fi
+
+api() { gh api "$@" 2>/dev/null; }
+
+head_info="$(api "$repo_path/pulls/$pr" --jq '[.head.sha, .state, (.draft|tostring), .mergeable_state] | @tsv')"
+if [ -z "$head_info" ]; then
+  echo "pr #$pr: could not read the pull request (check gh auth status and the number)"
+  exit 1
+fi
+IFS=$'\t' read -r head state draft mergeable <<<"$head_info"
+echo "PR #$pr  state=$state draft=$draft mergeable=$mergeable"
+echo "head   $head"
+if [ "$state" != open ]; then
+  echo "next   the pull request is $state; nothing to do"
+  exit 1
+fi
+
+blockers=()
+waiting=()
+
+# CI on the head commit.
+runs="$(api "$repo_path/commits/$head/check-runs?per_page=100" --jq '.check_runs[] | [.name, .status, (.conclusion // "-")] | @tsv')"
+ci_ok=0 ci_bad=0 ci_wait=0
+bad_names=""
+while IFS=$'\t' read -r name status conclusion; do
+  [ -z "$name" ] && continue
+  if [ "$status" != completed ]; then
+    ci_wait=$((ci_wait + 1))
+  elif [ "$conclusion" = success ] || [ "$conclusion" = skipped ] || [ "$conclusion" = neutral ]; then
+    ci_ok=$((ci_ok + 1))
+  else
+    ci_bad=$((ci_bad + 1))
+    bad_names="$bad_names $name($conclusion)"
+  fi
+done <<<"$runs"
+if [ -z "$runs" ]; then
+  echo "ci     no check runs reported on the head commit"
+  waiting+=("CI has not reported on $head")
+else
+  echo "ci     $ci_ok passed, $ci_bad failed, $ci_wait running${bad_names:+  (failed:$bad_names)}"
+  [ "$ci_bad" -gt 0 ] && blockers+=("CI failed:$bad_names")
+  [ "$ci_wait" -gt 0 ] && waiting+=("CI is still running")
+fi
+
+# Codex's state, from its summary comment.
+codex_json="$(api "$repo_path/issues/$pr/comments?per_page=100" --jq '
+  [ .[] | select((.user.login | ascii_downcase | contains("codex")) and (.body | contains("codex-review-state:v1"))) ]
+  | last | .body // empty
+  | capture("codex-review-state:v1 (?<j>\\{.*\\}) -->") | .j')"
+code_sha="" code_status="" code_unresolved=""
+if [ -n "$codex_json" ]; then
+  # Pull three fields out of the one-line JSON with sed, so jq is not needed.
+  code_sha="$(printf '%s' "$codex_json" | sed -n 's/.*"code_review":{[^}]*"commit_sha":"\([0-9a-f]*\)".*/\1/p')"
+  code_status="$(printf '%s' "$codex_json" | sed -n 's/.*"code_review":{[^}]*"status":"\([a-z_]*\)".*/\1/p')"
+  code_unresolved="$(printf '%s' "$codex_json" | sed -n 's/.*"code_review":{[^}]*"has_unresolved_findings":\([a-z]*\).*/\1/p')"
+fi
+
+# Was a review requested after the head commit and not yet answered? (Codex reviews when a PR is
+# opened or marked ready, not on every push, so a push needs a "@codex review" comment.)
+head_date="$(api "$repo_path/commits/$head" --jq '.commit.committer.date')"
+case "$head_date" in
+  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;;
+  *) head_date="9999-12-31T00:00:00Z" ;;
+esac
+request_after_head="$(api "$repo_path/issues/$pr/comments?per_page=100" --jq "
+  [ .[] | select((.user.login | ascii_downcase | contains(\"codex\") | not)
+                 and (.body | test(\"@codex review\"))
+                 and (.created_at > \"$head_date\")) ] | length")"
+
+if [ -z "$code_sha" ]; then
+  codex_state=unknown
+elif [ "$code_sha" != "$head" ]; then
+  codex_state=older
+elif [ "$code_status" = completed ]; then
+  codex_state=current
+else
+  codex_state=running
+fi
+
+case "$codex_state" in
+  current)
+    if [ "$code_unresolved" = false ]; then
+      echo "codex  reviewed the current head, no unresolved findings"
+    else
+      echo "codex  reviewed the current head; unresolved findings: ${code_unresolved:-unknown}"
+      blockers+=("Codex reported findings on the current head")
+    fi
+    ;;
+  running)
+    echo "codex  review of the current head is running (status: ${code_status:-unknown})"
+    waiting+=("Codex review is running")
+    ;;
+  older)
+    if [ "${request_after_head:-0}" -gt 0 ]; then
+      echo "codex  last reviewed ${code_sha:0:7}, not the head; a review was requested after the head commit"
+      waiting+=("Codex review was requested; do not ask again")
+    else
+      echo "codex  last reviewed ${code_sha:0:7}, not the head; no review requested since"
+      blockers+=("Codex has not reviewed the head: comment '@codex review'")
+    fi
+    ;;
+  *)
+    if [ "${request_after_head:-0}" -gt 0 ]; then
+      echo "codex  no readable review state; a review was requested after the head commit"
+      waiting+=("Codex review was requested; do not ask again")
+    else
+      echo "codex  no readable review state, and none requested since the head commit"
+      blockers+=("Codex has not reviewed the head: comment '@codex review'")
+    fi
+    ;;
+esac
+
+# Review threads (cloud route; unavailable elsewhere).
+threads="$(api "$repo_path/pulls/$pr/ccr/review_threads" --jq '[.[] | select(.resolved | not)] | length')"
+if [ -z "$threads" ]; then
+  echo "threads unknown (the review-thread route is not available here); check the PR page"
+  waiting+=("review threads could not be read")
+elif [ "$threads" -gt 0 ]; then
+  echo "threads $threads unresolved"
+  blockers+=("$threads unresolved review thread(s)")
+else
+  echo "threads none unresolved"
+fi
+
+if [ "${#blockers[@]}" -eq 0 ] && [ "${#waiting[@]}" -eq 0 ]; then
+  echo "next   no blockers on $head. This is not approval to merge: a person merges."
+  exit 0
+fi
+if [ "${#blockers[@]}" -gt 0 ]; then
+  echo "next   act: ${blockers[*]}"
+  [ "${#waiting[@]}" -gt 0 ] && echo "       then wait: ${waiting[*]}"
+else
+  echo "next   wait: ${waiting[*]}. Do not poll; the next event or check-in brings you back."
+fi
+exit 1

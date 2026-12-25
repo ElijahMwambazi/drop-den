@@ -5,6 +5,9 @@
     "allow": [
       "Bash(scripts/verify.sh *)",
       "Bash(bash scripts/verify.sh *)",
+      "Bash(scripts/test-ship-next.sh *)",
+      "Bash(scripts/issue-deps.sh *)",
+      "Bash(scripts/ship-next.sh *)",
       "Bash(cargo fmt *)",
       "Bash(cargo clippy *)",
       "Bash(cargo test *)",
@@ -19,17 +22,18 @@
       "Bash(git show *)",
       "Bash(git fetch *)",
       "Bash(git ls-remote *)",
+      "Bash(git rev-parse *)",
       "Bash(git branch --show-current)",
       "Bash(git switch *)",
       "Bash(git add *)",
       "Bash(git commit *)",
       "Bash(git push -u origin ai/*)",
-      "Bash(gh issue view *)",
-      "Bash(gh issue list *)",
-      "Bash(gh pr list *)",
-      "Bash(gh pr view *)",
-      "Bash(gh pr checks *)",
-      "Bash(gh pr create --draft *)"
+      "Bash(scripts/pr-status.sh *)",
+      "Bash(scripts/test-pr-status.sh *)",
+      "Bash(gh api repos/{owner}/{repo}/issues/*)",
+      "Bash(gh api repos/{owner}/{repo}/pulls -f *)",
+      "Bash(gh api repos/{owner}/{repo}/pulls/*/comments/*/replies *)",
+      "Bash(git merge --no-edit *)"
     ],
     "deny": [
       "Bash(git push *--force*)",
@@ -49,7 +53,12 @@
       "Bash(gh repo *)",
       "Bash(rm -rf *)",
       "Read(./.env)",
-      "Read(./.env.*)"
+      "Read(./.env.*)",
+      "Bash(gh api *merge*)",
+      "Bash(gh api *ready_for_review*)",
+      "Bash(gh api *auto_merge*)",
+      "Bash(gh api *--method DELETE*)",
+      "Bash(gh api *-X DELETE*)"
     ]
   }
 }

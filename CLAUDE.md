@@ -27,4 +27,4 @@ Run `scripts/verify.sh`. It mirrors CI: `cargo fmt --check`, `cargo clippy --all
 
 ## Workflow
 
-`/ship <issue-number | next>` implements an issue with an implementer agent and an independent reviewer agent. See `docs/AI_WORKFLOW.md`.
+`/ship <issue-number | next>` implements an issue with an implementer agent and an independent reviewer agent. See `docs/AI_WORKFLOW.md`. Codex reviews pull requests on GitHub using the guidelines in `AGENTS.md`; run `scripts/pr-status.sh <pr>` to see whether it has reviewed the latest commit.

@@ -1,52 +1,121 @@
 # Work queue
 
-`/ship next` takes the first item below whose issue is open, has no open pull request or `ai/issue-<n>-*` branch, and whose `Depends on #N` issues are all closed. An item is done when its issue is closed, which happens when its pull request merges (`Closes #<n>`).
+`/ship next` runs `scripts/ship-next.sh`, which reads this file. It follows epic #20; if the two disagree, fix this file.
 
-Reorder freely. Add an item by writing its issue number.
+How the script reads it:
+- Items are lines starting `- #<number>`.
+- **Prerequisites** must all be closed before anything else starts. If one is open, `/ship next` stops and says which.
+- **Deferred** sections are never picked by `/ship next`. Ship one deliberately with `/ship <number>`.
+- Every other section is the queue, in file order. File order is priority.
+- A line `Requires: #a #b` directly under a queue heading is a **phase gate**: nothing in that section is picked until every issue it names is closed. Gates are the architectural prerequisites; they follow the order of the phases in epic #20 and are maintained here by hand, so update them when the epic changes.
+- An item is ready when its issue is open, it has no open pull request (on an `ai/issue-<n>-*` branch, or saying `Closes #<n>`) and no `ai/issue-<n>-*` branch on the remote, its section's gate issues are all closed, and every issue in its `Depends on` list is closed. Several dependencies are all required.
+- An issue closes when its pull request merges with `Closes #<n>` in the description.
 
-## Before this queue starts (by hand)
+Check the order against the issues' `Depends on` lists with `scripts/ship-next.sh --check`. See the current status with `scripts/ship-next.sh --list`.
 
-- #1 and #5 are on branch `fix/host-claim-loopback`. Finish the proxy follow-up there, open its pull request, merge it. The items below assume that is merged.
+## Prerequisites (finished by hand before the queue starts)
 
-## Phase 0: safety and robustness
+- #1 Local host claim and reset consistency
+- #5 Keep PIN verification off the host lock
 
-- #2 Startup storage cleanup safety
-- #17 Storage cap accounts for real free disk space
-- #4 Non-ASCII filenames and Windows reserved names
-- #7 ZIP download-all robustness
-- #8 Global upload lock
+Both live on branch `fix/host-claim-loopback`, which still needs its proxy follow-up and review before merging. Its pull request must say `Closes #1` and `Closes #5`.
+
+## Phase 0: stabilise Home and shared code
+
+The epic lists #1 and #5 here; they are Prerequisites above.
+
+- #2 Storage ownership and startup cleanup
+- #6 Durable, consistent transfer decisions
+- #4 Portable filenames
+- #7 ZIP reliability and temporary file cleanup
+- #8 Concurrent uploads
+- #9 Download response headers
+- #17 Free space and reservation accounting
+- #52 Web and Android test coverage, extended as Office features land
+
+## Phase 1: Office boundaries and the transfer model
+
+Requires: #2 #6 #4 #7 #8 #9 #17
+
+- #39 Separate installations, storage and credentials
+- #40 Staff identity and session contracts
+- #21 Profile switch and backend restrictions
+- #41 One transfer reference with multiple files
+- #42 Lifecycle, visibility and atomic decisions
+- #43 Idempotent retries
+- #30 Operator documentation and threat model, updated through delivery
+
+## Phase 2: design foundation (independent of identity)
+
+- #38 Accessibility baseline
+- #31 Design tokens, brand configuration and shared components
+
+## Phase 2: identity, permissions and administration
+
+Requires: #39 #40
+
+- #44 Microsoft Entra sign-in and MFA policy
+- #45 Permission matrix for staff, administrators and auditors
+- #46 Staff directory and offboarding
+- #28 Administrative separation
+
+## Phase 3: transfer controls and history
+
+Requires: #21 #39 #40 #41 #42
+
+- #25 Purpose, classification and readable references
+- #22 One eligible staff recipient
+- #27 Audit events and restricted timelines
+- #26 Revoke the whole transfer
+- #29 Per-transfer expiry in Lusaka time
+- #50 Separate file disposal, history and audit retention
+
+## Phase 4: complete staff journeys
+
+Requires: #21 #31 #41 #42
+
+- #23 Inbox, Sent and New transfer shell
+- #32 Empty, error and expired states
+- #34 Responsive inbox
+- #33 Review and accept or decline
+- #35 Recipient picker
+- #24 Draft and review before upload
+- #36 Server-side undo
+- #37 Delivery history and revocation
+
+## Phase 5: deployment and recovery (needs IT and Compliance answers)
+
+Requires: #42 #44 #45
+
+The epic lists the open questions (scanner and server OS, proxy and certificate source, allowed-staff group, audit retention, classification levels). `/ship` stops on a question that has no recommended answer, so check the epic before running these.
+
+- #47 HTTPS, WebSockets and approved proxy configuration
+- #48 Quarantine and scanning
+- #49 Encrypted storage and key recovery
+- #51 Restore and reconcile revoked access
+- #53 Deployment, monitoring and operations
+
+## Home backlog (independent of Office, lowest priority)
+
 - #3 HTTP Range requests for audio and video preview
-- #6 Accept and reject persist before mutating memory
-- #9 `nosniff` on downloads
 - #10 Rate limit and cap messages
 - #11 RateLimiter eviction
 - #12 Minor cleanups
 
-## Office profile, backend first
+## Deferred: needs a person or a later release
 
-- #21 Office profile switch
-- #22 Required single recipient
-- #25 Purpose, classification and readable transfer IDs
-- #29 Per-transfer expiry in Lusaka time
-- #26 Revoke access
-- #27 Audit log
-- #28 Administrators cannot open others' transfers
+- #54 Browser pilot with fictional documents and assigned staff (people run the acceptance tests; also needs the organisation's own go-ahead)
+- #57 Native Android readiness (a separate release; required before Office is enabled in the Android wrapper)
+- #55 Optional notification emails (after the pilot)
+- #56 Document requests (after the pilot)
 
-## Office profile, design and screens
+## Deferred: Home features, independent of Office
 
-- #31 Design foundation
-- #38 Accessibility baseline
-- #23 Office UI shell
-- #32 Empty, error and expired states
-- #33 Review an incoming transfer
-- #34 Inbox
-- #35 Recipient picker
-- #24 New transfer flow
-- #36 Review and send, with undo window
-- #37 Sent details and revoke dialog
-- #30 Office documentation and threat model
+- #13 Media player modal for shared files
+- #14 Shared folders backend
+- #15 Shared folders UI
+- #16 Download a shared folder as a streaming ZIP
+- #18 Resumable uploads
+- #19 Spike: live camera, microphone and screen streaming
 
-## Not queued yet
-
-- #13 to #16, #18, #19 (media player, shared folders, resumable uploads, streaming): larger, add when ready.
-- #20 is the epic.
+(#20 is the epic and is never shipped.)
