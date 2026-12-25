@@ -145,28 +145,45 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> anyhow::R
     Ok(())
 }
 
-pub async fn insert_device(
+/// Stores a newly registered device and the setting that goes with it (the host id for a host
+/// claim, the rotated PIN hash for a join) in one transaction. If either write fails nothing is
+/// stored, so a failed registration leaves no device row behind.
+pub async fn insert_device_with_setting(
     pool: &SqlitePool,
     device: &Device,
     session_token_hash: &str,
+    setting_key: &str,
+    setting_value: &str,
 ) -> anyhow::Result<()> {
+    let mut transaction = pool.begin().await?;
+
     sqlx::query(
         r#"
         INSERT INTO devices (id, name, connected_at, session_token_hash)
         VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            name = excluded.name,
-            connected_at = excluded.connected_at,
-            session_token_hash = excluded.session_token_hash
         "#,
     )
     .bind(&device.id)
     .bind(&device.name)
     .bind(device.connected_at.to_rfc3339())
     .bind(session_token_hash)
-    .execute(pool)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO app_settings (key, value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = CURRENT_TIMESTAMP
+        "#,
+    )
+    .bind(setting_key)
+    .bind(setting_value)
+    .execute(&mut *transaction)
     .await?;
 
+    transaction.commit().await?;
     Ok(())
 }
 

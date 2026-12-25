@@ -62,6 +62,27 @@ http://<pc-lan-ip>:5173
 
 During development, Vite proxies `/api` and `/ws` to the Rust backend.
 
+### Claiming the host in development
+
+Only a loopback client can become host (see [Security model](./SECURITY.md)).
+Open `http://localhost:5173` on the machine running the backend first; phones and
+other computers see "Waiting for the host to start the den" until you do.
+
+The Vite proxy connects to the backend from 127.0.0.1, which would make every
+LAN device look like loopback. The proxy therefore sends `X-Forwarded-For`
+(`xfwd: true` in `frontend/vite.config.ts`), and the backend trusts it only in
+development mode (`DROP_DEN_MODE` unset or `development`) and only when the TCP
+peer is loopback. Packaged and desktop modes never trust forwarded headers.
+Reverse proxies are unsupported in every mode because they make every peer look
+like loopback.
+
+`yarn desktop:dev` (`tauri dev`) runs the desktop sidecar, which never trusts
+forwarded headers, behind the Vite dev server. To keep LAN devices from reaching
+that proxy and being mistaken for the host machine, `src-tauri/tauri.conf.json`
+starts Vite with `DROP_DEN_DEV_HOST=127.0.0.1`, so under `tauri dev` the dev
+server answers only on this machine. To test from a phone, run the backend in
+development mode and plain `yarn dev` (which listens on `0.0.0.0`) instead.
+
 ## Packaged mode
 
 Packaged mode builds the React frontend and serves it from the Rust backend.
@@ -114,6 +135,11 @@ DROP_DEN_DATABASE_PATH=/var/lib/drop-den/drop-den.sqlite
 DROP_DEN_STORAGE_DIR=/var/lib/drop-den/transfers
 DROP_DEN_FRONTEND_DIST=/usr/local/share/drop-den/frontend/dist
 ```
+
+The unit file also sets `DROP_DEN_MODE=packaged` itself, before reading
+`/etc/drop-den/drop-den.env`, so the service never falls back to development mode
+(which trusts `X-Forwarded-For`) if that line is removed from the env file. Values
+in the env file still override it, so do not set `DROP_DEN_MODE=development` there.
 
 Manage service:
 
@@ -234,9 +260,9 @@ cargo check --locked
 
 ## Host recovery
 
-If the host browser identity is lost, clear the persisted host device and let the next registered browser become host.
+If the host browser identity is lost, clear the persisted host device. The host role can then be claimed again only from the server machine itself (loopback); other devices wait until it does.
 
-Development:
+Development (then open `http://localhost:5173` on this machine to claim host):
 
 ```bash
 DROP_DEN_RESET_HOST=1 cargo run

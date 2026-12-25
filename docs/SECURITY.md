@@ -22,10 +22,66 @@ messages, and transfers because older device IDs were usable as credentials.
 After upgrade, every device must pair again. Orphaned legacy transfer files are
 removed during startup.
 
-The first device still becomes host without a PIN. Later devices need the
-current six-digit PIN; it is Argon2-hashed in SQLite, kept in plaintext only in
-runtime memory, rotated after each successful join, and rate-limited by source
-IP.
+## Claiming the host role
+
+The host is the machine running the server, so only that machine can claim the
+host role. While no host exists (fresh install, or after a host reset), a
+registration without a PIN is accepted only when the TCP peer address is
+loopback. A request with no peer address counts as non-loopback.
+
+Every other registration needs the current six-digit PIN. While no host exists,
+non-loopback registrations are refused with `409 Conflict` and a JSON body
+`{"code": "host_not_started", ...}`, even with a PIN; the web UI shows
+"Waiting for the host to start the den". `GET /api/config` reports
+`can_claim_host` so clients can show this before trying. A concurrent change of
+host state during registration returns `409` with `"code": "host_changed"`.
+
+On a packaged or headless install, the host claims the den by opening
+`http://localhost` (or `http://127.0.0.1`) on the server machine. The desktop app
+registers over loopback, so nothing changes for it. After a host reset, devices
+that are already paired keep their sessions; only the host role returns to the
+loopback-only claim.
+
+The join PIN is Argon2-hashed in SQLite, kept in plaintext only in runtime
+memory, rotated after each successful join, and rate-limited by source IP.
+
+Registration is two phases. Phase one reads the host and PIN state with
+short-lived reads and verifies the PIN on a blocking thread; no lock is held
+while hashing, so authenticated requests are never stalled by a join. Phase two
+commits under a membership lock that only registration, a host reset and a
+desktop reset take (ordinary authenticated requests never do). Under that lock
+the commit re-checks everything phase one observed: the host must still be the
+same device (its id is the host's generation, so a join begun under an earlier
+host is refused with `host_changed` even after the same machine claims the den
+again) and the PIN hash must be unchanged. A PIN therefore cannot be spent
+twice, and two simultaneous first registrations cannot both become host.
+
+The device row and its host or PIN setting are written in one SQLite
+transaction, and memory and events change only after it commits. A failed write
+leaves no device in storage, memory or events, and a failed join does not spend
+the PIN. The commit runs in its own task, so a client that disconnects mid-request
+cannot split it between the database and memory. A reset waits for an in-flight
+commit and then clears everything, so it cannot leave a late device or session
+behind.
+
+### Reverse proxies are unsupported
+
+Behind a reverse proxy (nginx, Caddy, a tunnel, a container port-forward that
+rewrites the source address) every client appears to connect from loopback, so
+every device on the network could claim the host role. Drop Den ignores
+`X-Forwarded-For` and similar headers in packaged and desktop modes and must not
+be deployed behind a proxy.
+
+The one exception is development mode (`DROP_DEN_MODE` unset or `development`),
+where the Vite dev server proxies LAN requests from 127.0.0.1. There, and only
+when the TCP peer is loopback, the rightmost `X-Forwarded-For` entry (appended by
+the dev proxy, so it cannot be forged by the client) is used as the client
+address; a malformed value is treated as non-loopback. Do not expose a
+development-mode backend to untrusted networks.
+
+`yarn desktop:dev` is the same situation in desktop mode: the dev server sits in
+front of a sidecar that ignores forwarded headers, so it is started bound to
+loopback only (`DROP_DEN_DEV_HOST=127.0.0.1`, see `docs/DEVELOPMENT.md`).
 
 ## Authorization
 

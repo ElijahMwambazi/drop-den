@@ -44,6 +44,8 @@ pub struct DownloadTicket {
 #[derive(Clone)]
 pub struct AppState {
     pub desktop_mode: bool,
+    /// Development only: trust `X-Forwarded-For` from a loopback peer (the Vite proxy).
+    pub trust_forwarded_for: bool,
     pub limits: ResourceLimits,
     pub storage_dir: PathBuf,
     pub db: SqlitePool,
@@ -55,6 +57,13 @@ pub struct AppState {
     pub download_tickets: Arc<RwLock<HashMap<String, DownloadTicket>>>,
     pub rate_limiter: RateLimiter,
     pub upload_lock: Arc<Mutex<()>>,
+    /// Serialises the commit of a device registration with a host or desktop reset, so a join
+    /// that started under an earlier host can never land after the reset. Only those three
+    /// operations take it. Ordinary authenticated requests never do, so holding it across the
+    /// short database write cannot stall them.
+    pub membership_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    pub hooks: Arc<crate::test_hooks::Hooks>,
     pub transfers: Arc<RwLock<HashMap<String, Transfer>>>,
     pub messages: Arc<RwLock<Vec<Message>>>,
     pub transfer_ttl_seconds: Arc<RwLock<u64>>,
@@ -63,6 +72,7 @@ pub struct AppState {
 
 pub struct AppStateInit {
     pub desktop_mode: bool,
+    pub trust_forwarded_for: bool,
     pub limits: ResourceLimits,
     pub storage_dir: PathBuf,
     pub db: SqlitePool,
@@ -80,6 +90,7 @@ impl AppState {
     pub fn new(init: AppStateInit) -> Self {
         let AppStateInit {
             desktop_mode,
+            trust_forwarded_for,
             limits,
             storage_dir,
             db,
@@ -96,6 +107,7 @@ impl AppState {
 
         Self {
             desktop_mode,
+            trust_forwarded_for,
             limits,
             storage_dir,
             db,
@@ -107,12 +119,25 @@ impl AppState {
             download_tickets: Arc::new(RwLock::new(HashMap::new())),
             rate_limiter: RateLimiter::default(),
             upload_lock: Arc::new(Mutex::new(())),
+            membership_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            hooks: Arc::new(crate::test_hooks::Hooks::default()),
             transfers: Arc::new(RwLock::new(transfers)),
             messages: Arc::new(RwLock::new(messages)),
             transfer_ttl_seconds: Arc::new(RwLock::new(transfer_ttl_seconds)),
             events,
         }
     }
+
+    /// Test-only pause point; a no-op in every other build.
+    #[cfg(test)]
+    pub async fn pause_at(&self, point: crate::test_hooks::Point) {
+        self.hooks.pause(point).await;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub async fn pause_at(&self, _point: crate::test_hooks::Point) {}
 
     pub fn broadcast_all<T: Serialize>(&self, event_type: &str, payload: &T) {
         self.broadcast(AppEvent {
