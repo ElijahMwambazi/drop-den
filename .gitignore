@@ -59,6 +59,10 @@ storage/messages/*
 *.log
 logs/
 
+# Claude Code local state
+.claude/settings.local.json
+.claude/out/
+
 # OS/editor
 .DS_Store
 Thumbs.db
