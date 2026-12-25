@@ -76,6 +76,13 @@ peer is loopback. Packaged and desktop modes never trust forwarded headers.
 Reverse proxies are unsupported in every mode because they make every peer look
 like loopback.
 
+`yarn desktop:dev` (`tauri dev`) runs the desktop sidecar, which never trusts
+forwarded headers, behind the Vite dev server. To keep LAN devices from reaching
+that proxy and being mistaken for the host machine, `src-tauri/tauri.conf.json`
+starts Vite with `DROP_DEN_DEV_HOST=127.0.0.1`, so under `tauri dev` the dev
+server answers only on this machine. To test from a phone, run the backend in
+development mode and plain `yarn dev` (which listens on `0.0.0.0`) instead.
+
 ## Packaged mode
 
 Packaged mode builds the React frontend and serves it from the Rust backend.

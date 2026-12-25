@@ -43,11 +43,26 @@ that are already paired keep their sessions; only the host role returns to the
 loopback-only claim.
 
 The join PIN is Argon2-hashed in SQLite, kept in plaintext only in runtime
-memory, rotated after each successful join, and rate-limited by source IP. PIN
-verification runs on a blocking thread without holding the host lock, and the
-host and PIN state are re-checked under the lock before committing, so a PIN
-cannot be spent twice and two simultaneous first registrations cannot both
-become host.
+memory, rotated after each successful join, and rate-limited by source IP.
+
+Registration is two phases. Phase one reads the host and PIN state with
+short-lived reads and verifies the PIN on a blocking thread; no lock is held
+while hashing, so authenticated requests are never stalled by a join. Phase two
+commits under a membership lock that only registration, a host reset and a
+desktop reset take (ordinary authenticated requests never do). Under that lock
+the commit re-checks everything phase one observed: the host must still be the
+same device (its id is the host's generation, so a join begun under an earlier
+host is refused with `host_changed` even after the same machine claims the den
+again) and the PIN hash must be unchanged. A PIN therefore cannot be spent
+twice, and two simultaneous first registrations cannot both become host.
+
+The device row and its host or PIN setting are written in one SQLite
+transaction, and memory and events change only after it commits. A failed write
+leaves no device in storage, memory or events, and a failed join does not spend
+the PIN. The commit runs in its own task, so a client that disconnects mid-request
+cannot split it between the database and memory. A reset waits for an in-flight
+commit and then clears everything, so it cannot leave a late device or session
+behind.
 
 ### Reverse proxies are unsupported
 
@@ -63,6 +78,10 @@ when the TCP peer is loopback, the rightmost `X-Forwarded-For` entry (appended b
 the dev proxy, so it cannot be forged by the client) is used as the client
 address; a malformed value is treated as non-loopback. Do not expose a
 development-mode backend to untrusted networks.
+
+`yarn desktop:dev` is the same situation in desktop mode: the dev server sits in
+front of a sidecar that ignores forwarded headers, so it is started bound to
+loopback only (`DROP_DEN_DEV_HOST=127.0.0.1`, see `docs/DEVELOPMENT.md`).
 
 ## Authorization
 

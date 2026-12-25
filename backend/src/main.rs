@@ -7,6 +7,7 @@ mod rate_limit;
 mod routes;
 mod settings;
 mod state;
+mod test_hooks;
 mod transfer_policy;
 mod ws;
 
@@ -894,61 +895,363 @@ mod tests {
         tokio::fs::remove_dir_all(test.root).await.unwrap();
     }
 
+    use crate::test_hooks::Point;
+
+    /// Only a deadlock guard. No test asserts that something happens within a time bound.
+    const DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+    async fn guarded<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(DEADLOCK_GUARD, future)
+            .await
+            .expect("timed out: a lock is probably held across a paused step")
+    }
+
+    async fn stored_device_count(test: &TestApp) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM devices")
+            .fetch_one(&test.state.db)
+            .await
+            .unwrap()
+    }
+
+    async fn stored_setting(test: &TestApp, key: &str) -> Option<String> {
+        sqlx::query_scalar::<_, String>("SELECT value FROM app_settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&test.state.db)
+            .await
+            .unwrap()
+    }
+
+    /// Makes every write of one `app_settings` key fail inside SQLite, so a test can force the
+    /// setting half of a registration to fail after the device row was written.
+    async fn force_setting_write_failure(test: &TestApp, key: &str) {
+        for operation in ["INSERT", "UPDATE"] {
+            sqlx::query(&format!(
+                "CREATE TRIGGER fail_{operation}_{key} BEFORE {operation} ON app_settings \
+                 WHEN NEW.key = '{key}' BEGIN SELECT RAISE(ABORT, 'forced setting write failure'); END"
+            ))
+            .execute(&test.state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn allow_setting_writes(test: &TestApp, key: &str) {
+        for operation in ["INSERT", "UPDATE"] {
+            sqlx::query(&format!("DROP TRIGGER fail_{operation}_{key}"))
+                .execute(&test.state.db)
+                .await
+                .unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn slow_pin_verification_does_not_block_authenticated_requests() {
+    async fn authenticated_requests_complete_while_a_pin_is_being_verified() {
         let test = test_app().await;
         let (_, host) = register(&test.app, "Host", None).await;
         let host = host.unwrap();
+        let pin = test.state.join_pin.read().await.clone();
 
-        // Argon2 reads its cost from the stored hash, so a deliberately costly
-        // hash makes verification slow without any test-only hook in the code.
-        let pin = "123456";
-        let params = argon2::Params::new(32 * 1024, 2, 1, None).unwrap();
-        let slow_hash = {
-            use argon2::password_hash::{PasswordHasher, SaltString};
-            let salt = SaltString::generate(&mut rand_core::OsRng);
-            argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-                .hash_password(pin.as_bytes(), &salt)
-                .unwrap()
-                .to_string()
-        };
-        *test.state.join_pin_hash.write().await = slow_hash;
-
+        let gate = test.state.hooks.install(Point::PinVerification);
         let app = test.app.clone();
-        let started = std::time::Instant::now();
         let registration =
-            tokio::spawn(
-                async move { register_from(&app, LAN_PEER, "Slow phone", Some(pin)).await },
-            );
-        // Let the registration reach the verification step.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::spawn(async move { register_from(&app, LAN_PEER, "Phone", Some(&pin)).await });
+        guarded(gate.wait_reached()).await;
 
-        let request_started = std::time::Instant::now();
+        // The registration is paused inside PIN verification. Nothing may be locked against it.
+        assert!(test.state.host_device_id.try_write().is_ok());
+        assert!(test.state.join_pin_hash.try_write().is_ok());
+        assert!(test.state.devices.try_write().is_ok());
+        assert!(test.state.sessions.try_write().is_ok());
+        let response = guarded(test.app.clone().oneshot(authorized_request(
+            "GET",
+            "/api/devices",
+            &host.session_token,
+        )))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!registration.is_finished());
+
+        gate.release(1);
+        let (status, joined) = guarded(registration).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert!(joined.is_some());
+
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_host_claim_leaves_no_registration_behind() {
+        let test = test_app().await;
+        let mut events = test.state.events.subscribe();
+        force_setting_write_failure(&test, "host_device_id").await;
+
+        let (status, device) = register(&test.app, "Host", None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(device.is_none());
+
+        assert_eq!(stored_device_count(&test).await, 0);
+        assert!(test.state.devices.read().await.is_empty());
+        assert!(test.state.sessions.read().await.is_empty());
+        assert!(test.state.host_device_id.read().await.is_none());
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        // What a restart would load.
+        let reloaded = db::load_persisted_runtime_state(&test.state.db)
+            .await
+            .unwrap();
+        assert!(reloaded.host_device_id.is_none());
+        assert!(reloaded.devices.is_empty());
+        assert!(reloaded.sessions.is_empty());
+
+        // The den can still be claimed once writes work again.
+        allow_setting_writes(&test, "host_device_id").await;
+        let (status, host) = register(&test.app, "Host", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored_device_count(&test).await, 1);
+        assert_eq!(
+            test.state.host_device_id.read().await.as_deref(),
+            Some(host.unwrap().id.as_str())
+        );
+
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_leaves_no_device_and_does_not_spend_the_pin() {
+        let test = test_app().await;
+        let (_, host) = register(&test.app, "Host", None).await;
+        let host = host.unwrap();
+        let pin = test.state.join_pin.read().await.clone();
+        let hash_before = test.state.join_pin_hash.read().await.clone();
+        let mut events = test.state.events.subscribe();
+        force_setting_write_failure(&test, "join_pin_hash").await;
+
+        let (status, device) = register_from(&test.app, LAN_PEER, "Phone", Some(&pin)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(device.is_none());
+
+        assert_eq!(stored_device_count(&test).await, 1);
+        assert_eq!(test.state.devices.read().await.len(), 1);
+        assert_eq!(test.state.sessions.read().await.len(), 1);
+        assert_eq!(*test.state.join_pin.read().await, pin);
+        assert_eq!(*test.state.join_pin_hash.read().await, hash_before);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        // What is stored, which is what a restart would build its state from.
+        assert_eq!(
+            stored_setting(&test, "join_pin_hash").await.as_deref(),
+            Some(hash_before.as_str())
+        );
+        assert_eq!(
+            stored_setting(&test, "host_device_id").await.as_deref(),
+            Some(host.id.as_str())
+        );
+
+        // The PIN was not spent: the same PIN works once writes work again.
+        allow_setting_writes(&test, "join_pin_hash").await;
+        let (status, _) = register_from(&test.app, LAN_PEER, "Phone", Some(&pin)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored_device_count(&test).await, 2);
+
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_begun_under_a_previous_host_cannot_commit_under_a_new_one() {
+        let test = test_app().await;
+        let (_, host_a) = register(&test.app, "Host A", None).await;
+        let host_a = host_a.unwrap();
+        let pin = test.state.join_pin.read().await.clone();
+
+        // A join verifies its PIN while host A is the host, then stops before committing.
+        let gate = test.state.hooks.install(Point::BeforeCommit);
+        let app = test.app.clone();
+        let late_join = tokio::spawn(async move {
+            register_response(&app, LAN_PEER, "Late phone", Some(&pin)).await
+        });
+        guarded(gate.wait_reached()).await;
+        test.state.hooks.remove(Point::BeforeCommit);
+
+        // The host resets, and this machine claims the den again. The PIN itself is unchanged.
         let response = test
             .app
             .clone()
             .oneshot(authorized_request(
-                "GET",
-                "/api/devices",
-                &host.session_token,
+                "POST",
+                "/api/host/reset",
+                &host_a.session_token,
             ))
             .await
             .unwrap();
-        let elapsed = request_started.elapsed();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            !registration.is_finished(),
-            "verification finished too quickly to prove anything (took {:?})",
-            started.elapsed()
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(150),
-            "GET /api/devices was blocked for {elapsed:?} during PIN verification"
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, host_b) = register(&test.app, "Host B", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let host_b = host_b.unwrap();
+
+        gate.release(1);
+        let response = guarded(late_join).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response_json(response).await["code"], "host_changed");
+
+        assert_eq!(stored_device_count(&test).await, 1);
+        assert_eq!(test.state.devices.read().await.len(), 1);
+        assert_eq!(test.state.sessions.read().await.len(), 1);
+        assert_eq!(
+            test.state.host_device_id.read().await.as_deref(),
+            Some(host_b.id.as_str())
         );
 
-        let (status, joined) = registration.await.unwrap();
-        assert_eq!(status, StatusCode::OK);
-        assert!(joined.is_some());
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_joins_verified_with_the_same_pin_commit_only_once() {
+        let test = test_app().await;
+        register(&test.app, "Host", None).await;
+        let pin = test.state.join_pin.read().await.clone();
+
+        // Both joins verify the PIN, then both stop before committing.
+        let gate = test.state.hooks.install(Point::BeforeCommit);
+        let attempts = (0..2)
+            .map(|index| {
+                let app = test.app.clone();
+                let pin = pin.clone();
+                tokio::spawn(async move {
+                    register_from(&app, LAN_PEER, &format!("Phone {index}"), Some(&pin))
+                        .await
+                        .0
+                })
+            })
+            .collect::<Vec<_>>();
+        guarded(gate.wait_reached()).await;
+        guarded(gate.wait_reached()).await;
+        test.state.hooks.remove(Point::BeforeCommit);
+        gate.release(2);
+
+        let mut statuses = Vec::new();
+        for attempt in attempts {
+            statuses.push(guarded(attempt).await.unwrap());
+        }
+        statuses.sort();
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+        assert_eq!(stored_device_count(&test).await, 2);
+        assert_eq!(test.state.devices.read().await.len(), 2);
+
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_desktop_reset_leaves_no_late_device_or_session() {
+        let test = test_app_with_desktop(true).await;
+        let (_, host) = register(&test.app, "Host", None).await;
+        let host = host.unwrap();
+        let pin = test.state.join_pin.read().await.clone();
+
+        // A join is inside its commit: PIN verified, membership lock held, nothing written yet.
+        let gate = test.state.hooks.install(Point::InsideCommit);
+        let app = test.app.clone();
+        let join = tokio::spawn(async move {
+            register_response(&app, LAN_PEER, "Late phone", Some(&pin)).await
+        });
+        guarded(gate.wait_reached()).await;
+        test.state.hooks.remove(Point::InsideCommit);
+
+        // The paused commit holds the lock that keeps a reset out of the middle of it.
+        assert!(test.state.membership_lock.try_lock().is_err());
+
+        let hashed = test.state.hooks.install(Point::ResetHashed);
+        let reset_request = with_peer(
+            authorized_request("POST", "/api/desktop/reset-all", &host.session_token),
+            LOOPBACK_PEER,
+        );
+        let app = test.app.clone();
+        let mut reset =
+            tokio::spawn(async move { app.oneshot(reset_request).await.unwrap().status() });
+        // Hashing the replacement PIN is slow in a debug build, so wait until the reset has
+        // finished it. Only a few quick database writes are left after that.
+        guarded(hashed.wait_reached()).await;
+        hashed.release(1);
+        // Give the reset every chance to finish before the commit does. With the membership lock
+        // it cannot, so this only decides which order is exercised; the assertions below hold
+        // for the correct order, and without the lock they fail.
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut reset)
+            .await
+            .ok();
+
+        gate.release(1);
+        let join_response = guarded(join).await.unwrap();
+        let reset_status = match early {
+            Some(status) => status.unwrap(),
+            None => guarded(reset).await.unwrap(),
+        };
+        let joined = if join_response.status() == StatusCode::OK {
+            Some(
+                serde_json::from_value::<RegisteredDevice>(response_json(join_response).await)
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        assert_eq!(reset_status, StatusCode::NO_CONTENT);
+        assert_eq!(stored_device_count(&test).await, 0);
+        assert!(test.state.devices.read().await.is_empty());
+        assert!(test.state.sessions.read().await.is_empty());
+        assert!(test.state.host_device_id.read().await.is_none());
+        if let Some(joined) = joined {
+            let response = test
+                .app
+                .clone()
+                .oneshot(authorized_request(
+                    "GET",
+                    "/api/devices",
+                    &joined.session_token,
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_request_cannot_split_a_commit_between_the_database_and_memory() {
+        let test = test_app().await;
+        register(&test.app, "Host", None).await;
+        let pin = test.state.join_pin.read().await.clone();
+
+        let gate = test.state.hooks.install(Point::AfterDbCommit);
+        let app = test.app.clone();
+        let client = tokio::spawn({
+            let pin = pin.clone();
+            async move { register_response(&app, LAN_PEER, "Phone", Some(&pin)).await }
+        });
+        guarded(gate.wait_reached()).await;
+        test.state.hooks.remove(Point::AfterDbCommit);
+
+        // The client disconnects after the database committed and before memory changed.
+        client.abort();
+        let _ = client.await;
+        gate.release(1);
+        // The commit holds the membership lock until it has finished, so this waits for it.
+        drop(guarded(test.state.membership_lock.lock()).await);
+
+        assert_eq!(stored_device_count(&test).await, 2);
+        assert_eq!(test.state.devices.read().await.len(), 2);
+        assert_eq!(test.state.sessions.read().await.len(), 2);
+        assert_ne!(*test.state.join_pin.read().await, pin);
 
         test.state.db.close().await;
         tokio::fs::remove_dir_all(test.root).await.unwrap();

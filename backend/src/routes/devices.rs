@@ -61,12 +61,18 @@ impl IntoResponse for RegisterError {
     }
 }
 
-/// What the request observed before committing, re-checked under the lock.
+/// What the request observed before committing. The commit re-checks all of it under the
+/// membership lock.
 enum Registration {
     /// No host existed and the peer is loopback: claim the host role.
     ClaimHost,
-    /// A host existed: the PIN verified against exactly this hash.
-    JoinWithPin { verified_hash: String },
+    /// A host existed: the PIN verified against exactly this hash while `host_id` was the host.
+    /// The host's device id is its generation: a reset followed by a new claim gives a new id, so
+    /// a join begun under the old host can never commit under the new one.
+    JoinWithPin {
+        host_id: String,
+        verified_hash: String,
+    },
 }
 
 pub async fn register_device(
@@ -94,23 +100,29 @@ pub async fn register_device(
         return Err(StatusCode::BAD_REQUEST.into());
     }
 
-    // Phase 1: decide using short-lived reads only. The host lock is never held
-    // across the Argon2 verification, because every authenticated request reads it.
-    let host_exists = state.host_device_id.read().await.is_some();
-    let registration = if host_exists {
-        let submitted_pin = input.join_pin.unwrap_or_default();
-        let current_hash = state.join_pin_hash.read().await.clone();
-        verify_pin_off_runtime(submitted_pin.trim().to_string(), current_hash.clone()).await?;
-        Registration::JoinWithPin {
-            verified_hash: current_hash,
+    // Phase 1: decide using short-lived reads only. No lock is held across the Argon2
+    // verification, because every authenticated request reads the host lock.
+    let observed_host = state.host_device_id.read().await.clone();
+    let registration = match observed_host {
+        Some(host_id) => {
+            let submitted_pin = input.join_pin.unwrap_or_default();
+            let verified_hash = state.join_pin_hash.read().await.clone();
+            verify_pin_off_runtime(
+                &state,
+                submitted_pin.trim().to_string(),
+                verified_hash.clone(),
+            )
+            .await?;
+            Registration::JoinWithPin {
+                host_id,
+                verified_hash,
+            }
         }
-    } else if client_ip.map(|ip| ip.is_loopback()).unwrap_or(false) {
-        Registration::ClaimHost
-    } else {
-        return Err(RegisterError::HostNotStarted);
+        None if client_ip.map(|ip| ip.is_loopback()).unwrap_or(false) => Registration::ClaimHost,
+        None => return Err(RegisterError::HostNotStarted),
     };
 
-    // The replacement PIN is also an Argon2 hash, so compute it before locking.
+    // The replacement PIN is also an Argon2 hash, so compute it before committing.
     let rotated_pin = match registration {
         Registration::JoinWithPin { .. } => Some(new_join_pin().await?),
         Registration::ClaimHost => None,
@@ -124,64 +136,84 @@ pub async fn register_device(
     let session_token = generate_session_token();
     let session_token_hash = hash_session_token(&session_token);
 
-    // Phase 2: commit under the lock and re-check what phase 1 observed, so two
-    // simultaneous first registrations cannot both become host and a join PIN
-    // cannot be spent twice.
-    let mut host_device_id = state.host_device_id.write().await;
-    match &registration {
-        Registration::ClaimHost => {
-            if host_device_id.is_some() {
-                return Err(RegisterError::HostChanged);
+    state.pause_at(crate::test_hooks::Point::BeforeCommit).await;
+
+    // Phase 2 runs in its own task. If the client disconnects and this handler is dropped, the
+    // commit still finishes as a whole instead of stopping between the database and memory.
+    let device = tokio::spawn(commit_registration(
+        state.clone(),
+        registration,
+        device,
+        session_token_hash,
+        rotated_pin,
+    ))
+    .await
+    .map_err(|error| {
+        tracing::error!(error = %error, "registration commit task failed");
+        RegisterError::Status(StatusCode::INTERNAL_SERVER_ERROR)
+    })??;
+
+    Ok(Json(RegisteredDevice {
+        device,
+        session_token,
+    }))
+}
+
+/// Re-checks what phase 1 observed and commits the registration.
+///
+/// The membership lock keeps registration and the two resets from interleaving, so two first
+/// registrations cannot both become host, a PIN cannot be spent twice, and a reset cannot leave a
+/// late device or session behind. The device row and its host or PIN setting go to the database in
+/// one transaction; memory and events change only after it commits.
+async fn commit_registration(
+    state: AppState,
+    registration: Registration,
+    device: Device,
+    session_token_hash: String,
+    rotated_pin: Option<(String, String)>,
+) -> Result<Device, RegisterError> {
+    let _membership = state.membership_lock.lock().await;
+
+    let current_host = state.host_device_id.read().await.clone();
+    match (&registration, &current_host) {
+        (Registration::ClaimHost, None) => {}
+        (Registration::ClaimHost, Some(_)) => return Err(RegisterError::HostChanged),
+        (Registration::JoinWithPin { .. }, None) => return Err(RegisterError::HostNotStarted),
+        (Registration::JoinWithPin { host_id, .. }, Some(current)) if host_id != current => {
+            return Err(RegisterError::HostChanged);
+        }
+        (Registration::JoinWithPin { verified_hash, .. }, Some(_)) => {
+            if *state.join_pin_hash.read().await != *verified_hash {
+                // Another device used (and rotated) the PIN since it was verified.
+                return Err(StatusCode::UNAUTHORIZED.into());
             }
         }
-        Registration::JoinWithPin { .. } => {
-            if host_device_id.is_none() {
-                return Err(RegisterError::HostNotStarted);
-            }
-        }
-    }
-    let mut join_pin_hash = state.join_pin_hash.write().await;
-    if let Registration::JoinWithPin { verified_hash } = &registration {
-        if *join_pin_hash != *verified_hash {
-            // Another device used (and rotated) the PIN since it was verified.
-            return Err(StatusCode::UNAUTHORIZED.into());
-        }
     }
 
-    db::insert_device(&state.db, &device, &session_token_hash)
-        .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "failed to persist registered device");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    state.pause_at(crate::test_hooks::Point::InsideCommit).await;
 
-    match rotated_pin {
-        None => {
-            db::set_setting(&state.db, "host_device_id", &device.id)
-                .await
-                .map_err(|error| {
-                    tracing::error!(error = %error, "failed to persist host device id");
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?;
+    let (setting_key, setting_value) = match &rotated_pin {
+        None => ("host_device_id", device.id.as_str()),
+        Some((_, new_hash)) => ("join_pin_hash", new_hash.as_str()),
+    };
+    db::insert_device_with_setting(
+        &state.db,
+        &device,
+        &session_token_hash,
+        setting_key,
+        setting_value,
+    )
+    .await
+    .map_err(|error| {
+        tracing::error!(error = %error, "failed to persist registered device");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
-            *host_device_id = Some(device.id.clone());
-        }
-        Some((new_pin, new_hash)) => {
-            db::set_setting(&state.db, "join_pin_hash", &new_hash)
-                .await
-                .map_err(|error| {
-                    tracing::error!(error = %error, "failed to persist rotated join pin hash");
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?;
+    state
+        .pause_at(crate::test_hooks::Point::AfterDbCommit)
+        .await;
 
-            *state.join_pin.write().await = new_pin;
-            *join_pin_hash = new_hash;
-        }
-    }
-
-    drop(join_pin_hash);
-    drop(host_device_id);
-
+    // Memory changes only after the database committed, and nothing below can fail.
     state
         .devices
         .write()
@@ -192,16 +224,27 @@ pub async fn register_device(
         .write()
         .await
         .insert(session_token_hash, device.id.clone());
+    match rotated_pin {
+        None => *state.host_device_id.write().await = Some(device.id.clone()),
+        Some((new_pin, new_hash)) => {
+            *state.join_pin.write().await = new_pin;
+            *state.join_pin_hash.write().await = new_hash;
+        }
+    }
 
     state.broadcast_all("device_registered", &device);
-
-    Ok(Json(RegisteredDevice {
-        device,
-        session_token,
-    }))
+    Ok(device)
 }
 
-async fn verify_pin_off_runtime(pin: String, hash: String) -> Result<(), RegisterError> {
+async fn verify_pin_off_runtime(
+    state: &AppState,
+    pin: String,
+    hash: String,
+) -> Result<(), RegisterError> {
+    state
+        .pause_at(crate::test_hooks::Point::PinVerification)
+        .await;
+
     let is_valid = tokio::task::spawn_blocking(move || db::verify_join_pin(&pin, &hash))
         .await
         .map_err(|error| {
@@ -291,6 +334,10 @@ pub async fn reset_host_identity(
 ) -> Result<StatusCode, StatusCode> {
     let requester = require_authenticated_device(&state, &headers).await?;
     let requesting_device_id = requester.id;
+
+    // A registration commit and a reset never run at the same time. Re-check the host under the
+    // lock: it may have been replaced since the request was authenticated.
+    let _membership = state.membership_lock.lock().await;
     let host_device_id = state.host_device_id.read().await.clone();
 
     if host_device_id.as_deref() != Some(requesting_device_id.as_str()) {
@@ -348,6 +395,15 @@ pub async fn reset_desktop_data(
         tracing::error!(error = %error, "failed to hash join pin during desktop reset");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+
+    state.pause_at(crate::test_hooks::Point::ResetHashed).await;
+
+    // Same exclusion as a host reset: no registration may commit between the database wipe and
+    // the memory wipe. Re-check the requester under the lock.
+    let _membership = state.membership_lock.lock().await;
+    if state.host_device_id.read().await.as_deref() != Some(requester.id.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     db::reset_all_data(&state.db, &new_pin_hash)
         .await
