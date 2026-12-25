@@ -10,7 +10,17 @@
 #
 # Codex state is read from the summary comment Codex keeps on the PR (the hidden
 # "codex-review-state:v1" marker). That format is observed, not documented: if it cannot be read,
-# the Codex line says "unknown" and the next action is to ask for a review.
+# the Codex line says "unknown" and the next action is to ask for a review. Only a comment from the
+# Codex connector counts: the exact login in DROP_DEN_CODEX_LOGIN (default
+# chatgpt-codex-connector[bot]) and an account of type Bot. A look-alike login is ignored.
+#
+# A review request ("@codex review") only counts for the head when the comment names the head's
+# full 40-character commit SHA. A commit's date says nothing about when it became the head, so
+# dates are not used. Post requests with the SHA in them.
+#
+# CI: only a conclusion of "success" counts as passed. "skipped" and "neutral" block, because a job
+# that did not run verified nothing. List checks that are allowed to be skipped, by exact name and
+# comma-separated, in DROP_DEN_OPTIONAL_CHECKS.
 #
 # Exit 0: CI green, Codex completed a review of the CURRENT head with no unresolved findings, and
 #         no review thread is open. This is "no blockers", not approval to merge.
@@ -32,6 +42,22 @@ if [ -n "${DROP_DEN_REPO:-}" ]; then
 fi
 
 api() { gh api "$@" 2>/dev/null; }
+
+# joined "a" "b": a; b
+joined() {
+  local out="" x
+  for x in "$@"; do out="${out:+$out; }$x"; done
+  printf '%s' "$out"
+}
+
+codex_login="${DROP_DEN_CODEX_LOGIN:-chatgpt-codex-connector[bot]}"
+case "$codex_login" in
+  *[!A-Za-z0-9._\[\]-]* | '')
+    echo "DROP_DEN_CODEX_LOGIN has characters a GitHub login cannot have" >&2
+    exit 2
+    ;;
+esac
+optional_checks=",${DROP_DEN_OPTIONAL_CHECKS:-},"
 
 head_info="$(api "$repo_path/pulls/$pr" --jq '[.head.sha, .state, (.draft|tostring), .mergeable_state] | @tsv')"
 if [ -z "$head_info" ]; then
@@ -57,7 +83,9 @@ while IFS=$'\t' read -r name status conclusion; do
   [ -z "$name" ] && continue
   if [ "$status" != completed ]; then
     ci_wait=$((ci_wait + 1))
-  elif [ "$conclusion" = success ] || [ "$conclusion" = skipped ] || [ "$conclusion" = neutral ]; then
+  elif [ "$conclusion" = success ]; then
+    ci_ok=$((ci_ok + 1))
+  elif { [ "$conclusion" = skipped ] || [ "$conclusion" = neutral ]; } && [[ "$optional_checks" == *",$name,"* ]]; then
     ci_ok=$((ci_ok + 1))
   else
     ci_bad=$((ci_bad + 1))
@@ -68,14 +96,14 @@ if [ -z "$runs" ]; then
   echo "ci     no check runs reported on the head commit"
   waiting+=("CI has not reported on $head")
 else
-  echo "ci     $ci_ok passed, $ci_bad failed, $ci_wait running${bad_names:+  (failed:$bad_names)}"
-  [ "$ci_bad" -gt 0 ] && blockers+=("CI failed:$bad_names")
+  echo "ci     $ci_ok passed, $ci_bad not passed, $ci_wait running${bad_names:+  (not passed:$bad_names)}"
+  [ "$ci_bad" -gt 0 ] && blockers+=("CI did not pass:$bad_names (a skipped check is not a pass)")
   [ "$ci_wait" -gt 0 ] && waiting+=("CI is still running")
 fi
 
 # Codex's state, from its summary comment.
 codex_json="$(api "$repo_path/issues/$pr/comments?per_page=100" --jq '
-  [ .[] | select((.user.login | ascii_downcase | contains("codex")) and (.body | contains("codex-review-state:v1"))) ]
+  [ .[] | select(.user.login == "'"$codex_login"'" and .user.type == "Bot" and (.body | contains("codex-review-state:v1"))) ]
   | last | .body // empty
   | capture("codex-review-state:v1 (?<j>\\{.*\\}) -->") | .j')"
 code_sha="" code_status="" code_unresolved=""
@@ -86,17 +114,17 @@ if [ -n "$codex_json" ]; then
   code_unresolved="$(printf '%s' "$codex_json" | sed -n 's/.*"code_review":{[^}]*"has_unresolved_findings":\([a-z]*\).*/\1/p')"
 fi
 
-# Was a review requested after the head commit and not yet answered? (Codex reviews when a PR is
-# opened or marked ready, not on every push, so a push needs a "@codex review" comment.)
-head_date="$(api "$repo_path/commits/$head" --jq '.commit.committer.date')"
-case "$head_date" in
-  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T*Z) ;;
-  *) head_date="9999-12-31T00:00:00Z" ;;
+# Was a review requested for THIS head and not yet answered? Codex reviews when a PR is opened or
+# marked ready, not on every push, so a push needs a "@codex review" comment. A request counts only
+# if it names the head's full SHA.
+case "$head" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) head_for_jq="$head" ;;
+  *) head_for_jq="no-such-commit" ;;
 esac
 request_after_head="$(api "$repo_path/issues/$pr/comments?per_page=100" --jq "
-  [ .[] | select((.user.login | ascii_downcase | contains(\"codex\") | not)
+  [ .[] | select(.user.login != \"$codex_login\"
                  and (.body | test(\"@codex review\"))
-                 and (.created_at > \"$head_date\")) ] | length")"
+                 and (.body | contains(\"$head_for_jq\"))) ] | length")"
 
 if [ -z "$code_sha" ]; then
   codex_state=unknown
@@ -123,20 +151,20 @@ case "$codex_state" in
     ;;
   older)
     if [ "${request_after_head:-0}" -gt 0 ]; then
-      echo "codex  last reviewed ${code_sha:0:7}, not the head; a review was requested after the head commit"
+      echo "codex  last reviewed ${code_sha:0:7}, not the head; a review was requested for the head"
       waiting+=("Codex review was requested; do not ask again")
     else
-      echo "codex  last reviewed ${code_sha:0:7}, not the head; no review requested since"
-      blockers+=("Codex has not reviewed the head: comment '@codex review'")
+      echo "codex  last reviewed ${code_sha:0:7}, not the head; no review requested for the head"
+      blockers+=("Codex has not reviewed the head: comment '@codex review' naming ${head}")
     fi
     ;;
   *)
     if [ "${request_after_head:-0}" -gt 0 ]; then
-      echo "codex  no readable review state; a review was requested after the head commit"
+      echo "codex  no readable review state; a review was requested for the head"
       waiting+=("Codex review was requested; do not ask again")
     else
-      echo "codex  no readable review state, and none requested since the head commit"
-      blockers+=("Codex has not reviewed the head: comment '@codex review'")
+      echo "codex  no readable review state, and none requested for the head"
+      blockers+=("Codex has not reviewed the head: comment '@codex review' naming ${head}")
     fi
     ;;
 esac
@@ -158,9 +186,9 @@ if [ "${#blockers[@]}" -eq 0 ] && [ "${#waiting[@]}" -eq 0 ]; then
   exit 0
 fi
 if [ "${#blockers[@]}" -gt 0 ]; then
-  echo "next   act: ${blockers[*]}"
-  [ "${#waiting[@]}" -gt 0 ] && echo "       then wait: ${waiting[*]}"
+  echo "next   act: $(joined "${blockers[@]}")"
+  [ "${#waiting[@]}" -gt 0 ] && echo "       then wait: $(joined "${waiting[@]}")"
 else
-  echo "next   wait: ${waiting[*]}. Do not poll; the next event or check-in brings you back."
+  echo "next   wait: $(joined "${waiting[@]}"). Do not poll; the next event or check-in brings you back."
 fi
 exit 1

@@ -85,8 +85,8 @@ Review one exact commit.
 
 Codex is the independent reviewer; the `reviewer` subagent is only a first check. Codex reviews a pull request when it is opened for review or a draft is marked ready, and when asked with a comment. It does **not** review every push.
 
-1. Run `scripts/pr-status.sh <pr>` and read its last line. It reports the head commit, CI on that commit, whether Codex reviewed **that** commit, and open review threads.
-2. If it says Codex has not reviewed the head, post one comment asking for it: `gh api repos/{owner}/{repo}/issues/<pr>/comments -F body=@<file>`. The file holds `@codex review`, one line naming the issue and the commit, then the Claude Code footer. Whether Codex answers on a draft is unverified; if it does not, say so in the report and leave marking the PR ready to the user.
+1. Run `scripts/pr-status.sh <pr>` and read its last line. It reports the head commit, CI on that commit (only `success` counts; a skipped check is not a pass), whether the Codex connector reviewed **that** commit, and open review threads.
+2. If it says Codex has not reviewed the head, post one comment asking for it: `gh api repos/{owner}/{repo}/issues/<pr>/comments -F body=@<file>`. The file holds `@codex review`, one line naming the issue and the head's **full 40-character SHA**, then the Claude Code footer. `scripts/pr-status.sh` counts a request only if it names the head's SHA, so a request without it is treated as not made. Whether Codex answers on a draft is unverified; if it does not, say so in the report and leave marking the PR ready to the user.
 3. Do not ask again while `pr-status.sh` says a review was requested or is running. Do not poll and do not sleep. In the cloud, subscribe to the pull request (`subscribe_pr_activity`) and end your turn; events bring you back. Locally, write the checkpoint (below) and stop.
 4. Silence, a missing review, a timeout, or a review of an older commit is **never** approval. Only a Codex review of the current head with no unresolved findings, green CI and no open threads is "no blockers", and even that is not permission to merge. A person merges.
 5. For each Codex finding:

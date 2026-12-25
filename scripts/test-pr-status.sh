@@ -37,7 +37,6 @@ export DROP_DEN_REPO="o/r"
 
 HEAD=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 OLD=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-HEAD_DATE="2026-12-25T10:00:00Z"
 
 fx() { printf '%s\n' "$2" >"$FAKE_FX/$1.json"; }
 
@@ -46,7 +45,6 @@ base() {
   rm -f "$FAKE_FX"/*
   fx pulls_58 "{\"head\":{\"sha\":\"$HEAD\"},\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\"}"
   fx "commits_${HEAD}_check-runs" "{\"check_runs\":[{\"name\":\"backend\",\"status\":\"${2:-completed}\",\"conclusion\":\"${1:-success}\"},{\"name\":\"frontend\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
-  fx "commits_${HEAD}" "{\"commit\":{\"committer\":{\"date\":\"$HEAD_DATE\"}}}"
   fx pulls_58_ccr_review_threads '[{"resolved":true,"outdated":true}]'
   fx issues_58_comments '[]'
 }
@@ -57,11 +55,18 @@ codex() {
   local body
   body="$(printf '<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":true,"has_unresolved_findings":%s,"status":"%s"},"security_review":{"commit_sha":null,"has_any_findings":null,"has_unresolved_findings":null,"status":null}} -->\n\nCodex Review Summary' "$1" "$3" "$2")"
   jq -n --arg b "$body" --argjson more "[${4:-}]" \
-    '[{user: {login: "chatgpt-codex-connector[bot]"}, body: $b, created_at: "2026-12-25T10:05:00Z"}] + $more' \
+    '[{user: {login: "chatgpt-codex-connector[bot]", type: "Bot"}, body: $b, created_at: "2026-12-25T10:05:00Z"}] + $more' \
     >"$FAKE_FX/issues_58_comments.json"
 }
-request() { # a person's "@codex review" comment at the given time
-  printf '{"user":{"login":"someone"},"body":"@codex review\\nplease","created_at":"%s"}' "$1"
+request() { # a person's "@codex review" comment; $1 = text that goes after it (a SHA, or nothing)
+  printf '{"user":{"login":"someone","type":"User"},"body":"@codex review\\n%s","created_at":"2026-12-25T10:30:00Z"}' "$1"
+}
+# spoof <login> <type>: a comment that copies Codex's marker for the current head, saying clean, from <login>.
+spoof() {
+  local body
+  body="$(printf '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":false,"has_unresolved_findings":false,"status":"completed"}} -->' "$HEAD")"
+  jq -n --arg b "$body" --arg l "$1" --arg t "$2" \
+    '[{user: {login: $l, type: $t}, body: $b, created_at: "2026-12-25T10:05:00Z"}]' >"$FAKE_FX/issues_58_comments.json"
 }
 
 pass=0
@@ -86,17 +91,22 @@ echo "pr-status.sh: Codex state"
 base
 codex "$OLD" completed true
 run
-check "an earlier review is not a review of the head" $([ "$rc" -eq 1 ] && has "last reviewed bbbbbbb, not the head" && has "comment '@codex review'" && echo 0 || echo 1)
+check "an earlier review is not a review of the head" $([ "$rc" -eq 1 ] && has "last reviewed bbbbbbb, not the head" && has "comment '@codex review' naming" && echo 0 || echo 1)
 
 base
-codex "$OLD" completed true "$(request 2026-12-25T10:30:00Z)"
+codex "$OLD" completed true "$(request "commit $HEAD")"
 run
-check "a review requested after the head means wait, do not ask again" $([ "$rc" -eq 1 ] && has "do not ask again" && ! has "act:" && echo 0 || echo 1)
+check "a review requested for the head means wait, do not ask again" $([ "$rc" -eq 1 ] && has "do not ask again" && ! has "act:" && echo 0 || echo 1)
 
 base
-codex "$OLD" completed true "$(request 2026-12-25T09:00:00Z)"
+codex "$OLD" completed true "$(request "commit $OLD")"
 run
-check "a request made before the head commit does not count" $([ "$rc" -eq 1 ] && has "comment '@codex review'" && echo 0 || echo 1)
+check "a request that names an older commit does not count for the head" $([ "$rc" -eq 1 ] && has "act:" && has "naming $HEAD" && echo 0 || echo 1)
+
+base
+codex "$OLD" completed true "$(request "")"
+run
+check "a request that names no commit does not count" $([ "$rc" -eq 1 ] && has "act:" && echo 0 || echo 1)
 
 base
 codex "$HEAD" in_progress null
@@ -116,23 +126,78 @@ check "clear is not approval to merge" $(has "not approval to merge" && echo 0 |
 
 base
 run
-check "no Codex comment at all is never clear" $([ "$rc" -eq 1 ] && has "no readable review state" && has "comment '@codex review'" && echo 0 || echo 1)
+check "no Codex comment at all is never clear" $([ "$rc" -eq 1 ] && has "no readable review state" && has "comment '@codex review' naming" && echo 0 || echo 1)
 
 base
-fx issues_58_comments '[{"user":{"login":"chatgpt-codex-connector[bot]"},"body":"Codex Review: Didn'"'"'t find any major issues","created_at":"2026-12-25T10:05:00Z"}]'
+fx issues_58_comments '[{"user":{"login":"chatgpt-codex-connector[bot]","type":"Bot"},"body":"Codex Review: Didn'"'"'t find any major issues","created_at":"2026-12-25T10:05:00Z"}]'
 run
 check "a Codex comment without the state marker is not trusted" $([ "$rc" -eq 1 ] && has "no readable review state" && echo 0 || echo 1)
+
+echo "pr-status.sh: who counts as Codex"
+base
+spoof "not-the-codex-bot" Bot
+run
+check "a look-alike login that copies a clean marker is ignored" $([ "$rc" -eq 1 ] && has "no readable review state" && ! has "reviewed the current head" && echo 0 || echo 1)
+base
+spoof "codex-fan" User
+run
+check "a user whose login contains codex is ignored" $([ "$rc" -eq 1 ] && has "no readable review state" && echo 0 || echo 1)
+base
+spoof "chatgpt-codex-connector[bot]" User
+run
+check "the right login with a non-bot account type is ignored" $([ "$rc" -eq 1 ] && has "no readable review state" && echo 0 || echo 1)
+base
+spoof "chatgpt-codex-connector[bot]" Bot
+run
+check "the real connector identity is trusted" $([ "$rc" -eq 0 ] && has "reviewed the current head, no unresolved findings" && echo 0 || echo 1)
+base
+spoof "my-review-bot[bot]" Bot
+out="$(DROP_DEN_CODEX_LOGIN='my-review-bot[bot]' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "the trusted login can be overridden" $([ "$rc" -eq 0 ] && echo 0 || echo 1)
+out="$(DROP_DEN_CODEX_LOGIN='bad login";' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "an invalid override is rejected" $([ "$rc" -eq 2 ] && echo 0 || echo 1)
 
 echo "pr-status.sh: CI and threads"
 base failure
 codex "$HEAD" completed false
 run
-check "failed CI blocks even with a clean Codex review" $([ "$rc" -eq 1 ] && has "CI failed: backend(failure)" && echo 0 || echo 1)
+check "failed CI blocks even with a clean Codex review" $([ "$rc" -eq 1 ] && has "CI did not pass: backend(failure)" && echo 0 || echo 1)
+
+base - in_progress
+codex "$OLD" completed true "$(request "commit $HEAD")"
+run
+check "wait items are separated" $(has "CI is still running; Codex review was requested" && echo 0 || echo 1)
 
 base - in_progress
 codex "$HEAD" completed false
 run
 check "running CI means wait" $([ "$rc" -eq 1 ] && has "CI is still running" && echo 0 || echo 1)
+
+base skipped
+codex "$HEAD" completed false
+run
+check "a skipped check is not a pass, even with a clean Codex review" $([ "$rc" -eq 1 ] && has "backend(skipped)" && has "a skipped check is not a pass" && echo 0 || echo 1)
+base neutral
+codex "$HEAD" completed false
+run
+check "a neutral check is not a pass" $([ "$rc" -eq 1 ] && has "backend(neutral)" && echo 0 || echo 1)
+base skipped
+codex "$HEAD" completed false
+out="$(DROP_DEN_OPTIONAL_CHECKS='docs,backend' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "a skipped check listed as optional is tolerated" $([ "$rc" -eq 0 ] && echo 0 || echo 1)
+base failure
+codex "$HEAD" completed false
+out="$(DROP_DEN_OPTIONAL_CHECKS='backend' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "listing a check as optional never excuses a failure" $([ "$rc" -eq 1 ] && has "backend(failure)" && echo 0 || echo 1)
+base skipped
+codex "$HEAD" completed false
+out="$(DROP_DEN_OPTIONAL_CHECKS='back' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "optional names match exactly, not by prefix" $([ "$rc" -eq 1 ] && has "backend(skipped)" && echo 0 || echo 1)
 
 base
 codex "$HEAD" completed false
