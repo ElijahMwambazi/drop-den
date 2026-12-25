@@ -128,13 +128,22 @@ gate_state() {
   title="$saved_title"
 }
 
-# One line per open pull request: head branch, title, body (newlines flattened).
-open_prs="$(gh api "$repo_path/pulls?state=open&per_page=100" --jq '.[] | [.head.ref, .title, ((.body // "") | gsub("[\r\n]+"; " "))] | join("\t")' 2>/dev/null || true)"
+# Take one complete snapshot before selecting work. An empty result is valid only on success.
+load_in_progress() {
+  open_prs="$(gh api "$repo_path/pulls?state=open&per_page=100" --paginate --jq '.[] | [.head.ref, .title, ((.body // "") | gsub("[\r\n]+"; " "))] | join("\t")' 2>/dev/null)" || {
+    echo "STOP could not read open pull requests. Check gh access and retry."
+    exit 1
+  }
+  branches="$(git -C "$ROOT" ls-remote --heads "$REMOTE" 'ai/issue-*' 2>/dev/null)" || {
+    echo "STOP could not read branches on $REMOTE. Check remote access and retry."
+    exit 1
+  }
+}
 
 # has_open_pr <n>: true if an open PR is on an ai/issue-<n>-* branch or says it closes the issue.
 has_open_pr() {
-  printf '%s\n' "$open_prs" | grep -qE "^ai/issue-$1-" && return 0
-  printf '%s\n' "$open_prs" | grep -qiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):? #$1([^0-9]|\$)"
+  grep -qE "^ai/issue-$1-" <<<"$open_prs" && return 0
+  grep -qiE "(close[sd]?|fix(e[sd])?|resolve[sd]?):? #$1([^0-9]|\$)" <<<"$open_prs"
 }
 
 # gates_for <n>: sets $item_gates to the comma-separated phase-gate issues of a queued item.
@@ -162,7 +171,7 @@ classify() {
   if has_open_pr "$n"; then
     st=in-review; why="pull request open"; return
   fi
-  if [ -n "$(git -C "$ROOT" ls-remote --heads "$REMOTE" "ai/issue-$n-*" 2>/dev/null)" ]; then
+  if grep -q "refs/heads/ai/issue-$n-" <<<"$branches"; then
     st=in-review; why="branch ai/issue-$n-* exists on $REMOTE"; return
   fi
   gates_for "$n"
@@ -242,6 +251,7 @@ if [ "$mode" = next ]; then
     echo "work, then run /ship next again."
     exit 1
   fi
+  load_in_progress
   skipped=()
   open_items=0
   for n in ${queue[@]+"${queue[@]}"}; do
@@ -268,6 +278,7 @@ if [ "$mode" = next ]; then
 fi
 
 # --list
+load_in_progress
 echo "Prerequisites:"
 for n in ${prereqs[@]+"${prereqs[@]}"}; do
   info "$n"
@@ -281,7 +292,7 @@ first=""
 for n in ${queue[@]+"${queue[@]}"}; do
   classify "$n"
   label="$st"
-  if [ "$st" = ready ] && [ -z "$first" ]; then
+  if [ "$st" = ready ] && [ -z "$first" ] && [ "${#unmet[@]}" -eq 0 ] && [ "${#prereqs[@]}" -gt 0 ]; then
     first="$n"
     label="NEXT"
   fi

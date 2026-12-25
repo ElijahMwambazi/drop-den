@@ -44,7 +44,10 @@ fx() { printf '%s\n' "$2" >"$FAKE_FX/$1.json"; }
 base() {
   rm -f "$FAKE_FX"/*
   fx pulls_58 "{\"head\":{\"sha\":\"$HEAD\"},\"state\":\"open\",\"draft\":false,\"mergeable_state\":\"clean\"}"
-  fx "commits_${HEAD}_check-runs" "{\"check_runs\":[{\"name\":\"backend\",\"status\":\"${2:-completed}\",\"conclusion\":\"${1:-success}\"},{\"name\":\"frontend\",\"status\":\"completed\",\"conclusion\":\"success\"}]}"
+  jq -n --arg status "${2:-completed}" --arg result "${1:-success}" '
+    {check_runs: [("backend","frontend","android","tauri") |
+      {name: ., app: {slug: "github-actions"}, status: "completed", conclusion: "success"}]}
+    | .check_runs[0] += {status: $status, conclusion: $result}' >"$FAKE_FX/commits_${HEAD}_check-runs.json"
   fx pulls_58_ccr_review_threads '[{"resolved":true,"outdated":true}]'
   fx issues_58_comments '[]'
 }
@@ -160,6 +163,22 @@ rc=$?
 check "an invalid override is rejected" $([ "$rc" -eq 2 ] && echo 0 || echo 1)
 
 echo "pr-status.sh: CI and threads"
+for job in backend frontend android tauri; do
+  base
+  codex "$HEAD" completed false
+  file="$FAKE_FX/commits_${HEAD}_check-runs.json"
+  jq --arg job "$job" '(.check_runs[] | select(.name == $job)).name = "unrelated"' "$file" >"$file.tmp"
+  mv "$file.tmp" "$file"
+  run
+  check "a missing $job job blocks despite four successes" $([ "$rc" -eq 1 ] && has "missing" && has "$job" && echo 0 || echo 1)
+done
+base
+codex "$HEAD" completed false
+file="$FAKE_FX/commits_${HEAD}_check-runs.json"
+jq '.check_runs[0].app.slug = "other"' "$file" >"$file.tmp"
+mv "$file.tmp" "$file"
+run
+check "a same-name check from another app cannot replace backend" $([ "$rc" -eq 1 ] && has "missing" && has "backend" && echo 0 || echo 1)
 base failure
 codex "$HEAD" completed false
 run
@@ -186,6 +205,14 @@ check "a neutral check is not a pass" $([ "$rc" -eq 1 ] && has "backend(neutral)
 base skipped
 codex "$HEAD" completed false
 out="$(DROP_DEN_OPTIONAL_CHECKS='docs,backend' "$HERE/pr-status.sh" 58 2>&1)"
+rc=$?
+check "a required job cannot be made optional" $([ "$rc" -eq 1 ] && has "backend(skipped)" && echo 0 || echo 1)
+base
+codex "$HEAD" completed false
+file="$FAKE_FX/commits_${HEAD}_check-runs.json"
+jq '.check_runs += [{name:"docs", status:"completed", conclusion:"skipped"}]' "$file" >"$file.tmp"
+mv "$file.tmp" "$file"
+out="$(DROP_DEN_OPTIONAL_CHECKS='docs' "$HERE/pr-status.sh" 58 2>&1)"
 rc=$?
 check "a skipped check listed as optional is tolerated" $([ "$rc" -eq 0 ] && echo 0 || echo 1)
 base failure

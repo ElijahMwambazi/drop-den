@@ -37,8 +37,10 @@ chmod +x "$tmp/bin/gh"
 export PATH="$tmp/bin:$PATH"
 export FAKE_FX="$tmp/fx"
 export DROP_DEN_REPO="o/r"
-export DROP_DEN_REMOTE="$tmp/no-such-remote"
+export DROP_DEN_REMOTE="$tmp/remote.git"
+git init -q --bare "$DROP_DEN_REMOTE" || exit 1
 export DROP_DEN_QUEUE_FILE="$tmp/queue.md"
+: >"$DROP_DEN_QUEUE_FILE"
 
 issue() { # issue <n> <open|closed> <title> [body]
   printf '%s' "$2" >"$FAKE_FX/$1.state"
@@ -111,6 +113,8 @@ out="$("$HERE/ship-next.sh")"
 rc=$?
 check "stops when both prerequisites are open" $([ "$rc" -eq 1 ] && has "STOP prerequisites" && has "#1 is still open" && has "#5 is still open" && echo 0 || echo 1)
 check "does not start the queue" $(lacks "READY" && echo 0 || echo 1)
+out="$("$HERE/ship-next.sh" --list)"
+check "list has no NEXT with unmet prerequisites" $(lacks "NEXT" && echo 0 || echo 1)
 issue 1 closed "First"
 out="$("$HERE/ship-next.sh")"
 rc=$?
@@ -176,6 +180,51 @@ issue 14 closed "Dep B"
 out="$("$HERE/ship-next.sh")"
 rc=$?
 check "becomes ready once every dependency is closed" $([ "$rc" -eq 0 ] && has "READY 11 Two open dependencies" && echo 0 || echo 1)
+
+echo "ship-next.sh: duplicate work checks"
+rm "$FAKE_FX/pulls.txt"
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "unreadable PRs stop selection" $([ "$rc" -eq 1 ] && has "STOP" && has "pull requests" && lacks "READY" && echo 0 || echo 1)
+: >"$FAKE_FX/pulls.txt"
+out="$(DROP_DEN_REMOTE="$tmp/missing" "$HERE/ship-next.sh")"
+rc=$?
+check "an unreachable remote stops selection" $([ "$rc" -eq 1 ] && has "STOP" && has "branches" && lacks "READY" && echo 0 || echo 1)
+issue 10 closed "Done"
+git -C "$DROP_DEN_REMOTE" -c user.name=Test -c user.email=test@example.invalid commit-tree "$(git -C "$DROP_DEN_REMOTE" mktree </dev/null)" -m fixture >"$tmp/commit" || exit 1
+git -C "$DROP_DEN_REMOTE" update-ref refs/heads/ai/issue-11-work "$(cat "$tmp/commit")" || exit 1
+out="$("$HERE/ship-next.sh")"
+check "a remote branch without a PR reserves the issue" $(has "READY 16" && lacks "READY 11" && echo 0 || echo 1)
+
+echo "ship-next.sh: Office profile dependencies"
+reset_fx
+# Exercise the real queue through #21 with its two predecessors in review.
+sed '/^- #41 /,$d' "$HERE/../.claude/queue.md" >"$tmp/queue.md"
+for n in 1 5 2 6 4 7 8 9 17 52; do issue "$n" closed Done; done
+issue 39 open Isolation
+issue 40 open Identity
+issue 21 open Profile "Apply #39 before cleanup. Use #40 for Office identity."
+printf 'work/a\tCloses #39\nwork/b\tCloses #40\n' >"$FAKE_FX/pulls.txt"
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "both Office dependencies in review block #21" $([ "$rc" -eq 1 ] && has "waiting on #39 #40" && lacks "READY" && echo 0 || echo 1)
+issue 40 closed Identity
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "open #39 alone blocks #21" $([ "$rc" -eq 1 ] && has "waiting on #39" && lacks "READY" && echo 0 || echo 1)
+issue 40 open Identity
+issue 39 closed Isolation
+out="$("$HERE/issue-deps.sh" 21)"
+rc=$?
+check "explicit #21 also waits for #40" $([ "$rc" -eq 1 ] && has "#39 closed" && has "#40 open" && echo 0 || echo 1)
+issue 40 closed Identity
+out="$("$HERE/ship-next.sh")"
+check "both closed release #21" $(has "READY 21" && echo 0 || echo 1)
+issue 14 open Folders $'## Depends on\n#3 (Range), #1 (host).\n\n## Acceptance\nSee #99.'
+issue 3 open Range
+out="$("$HERE/issue-deps.sh" 14)"
+rc=$?
+check "dependency headings include all listed issues only" $([ "$rc" -eq 1 ] && has "#3 open" && has "#1 closed" && lacks "#99" && echo 0 || echo 1)
 
 echo "ship-next.sh: --check"
 reset_fx

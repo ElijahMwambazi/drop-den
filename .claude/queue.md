@@ -4,6 +4,7 @@
 
 How the script reads it:
 - Items are lines starting `- #<number>`.
+- An indented `Depends on: #a #b` immediately below an item adds prerequisites that the issue describes in prose. These apply to both numbered and automatic runs.
 - **Prerequisites** must all be closed before anything else starts. If one is open, `/ship next` stops and says which.
 - **Deferred** sections are never picked by `/ship next`. Ship one deliberately with `/ship <number>`.
 - Every other section is the queue, in file order. File order is priority.
@@ -18,7 +19,7 @@ Check the order against the issues' `Depends on` lists with `scripts/ship-next.s
 - #1 Local host claim and reset consistency
 - #5 Keep PIN verification off the host lock
 
-Both live on branch `fix/host-claim-loopback`, which still needs its proxy follow-up and review before merging. Its pull request must say `Closes #1` and `Closes #5`.
+PR #59 closed both issues. Keep them here so reopening either stops the queue.
 
 ## Phase 0: stabilise Home and shared code
 
@@ -40,6 +41,7 @@ Requires: #2 #6 #4 #7 #8 #9 #17
 - #39 Separate installations, storage and credentials
 - #40 Staff identity and session contracts
 - #21 Profile switch and backend restrictions
+  Depends on: #39 #40
 - #41 One transfer reference with multiple files
 - #42 Lifecycle, visibility and atomic decisions
 - #43 Idempotent retries
@@ -114,7 +116,9 @@ The epic lists the open questions (scanner and server OS, proxy and certificate 
 - #13 Media player modal for shared files
 - #14 Shared folders backend
 - #15 Shared folders UI
+  Depends on: #13 #14
 - #16 Download a shared folder as a streaming ZIP
+  Depends on: #14
 - #18 Resumable uploads
 - #19 Spike: live camera, microphone and screen streaming
 

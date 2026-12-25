@@ -7,6 +7,7 @@
 # "Depends on #21, #40, #41 and #43." lists all four. The sentence ends at the first ". " or at the
 # end of the line. "Part of #20" and "Refines #23" are not dependencies.
 #
+# Also read Markdown "## Depends on" sections and explicit per-item dependencies in the queue.
 # Output: one "#<n> <open|closed|unreadable> <title>" line per dependency, or "no dependencies".
 # Exit 0 if there are none or all are closed. Exit 1 if any is open or cannot be read. Exit 2 for
 # bad usage. DROP_DEN_REPO=owner/name overrides the repository taken from the git remote.
@@ -30,12 +31,39 @@ body="$(gh api "$repo_path/issues/$issue" --jq '.body // ""' 2>/dev/null)" || {
   exit 1
 }
 
+queue="${DROP_DEN_QUEUE_FILE:-$(dirname "${BASH_SOURCE[0]}")/../.claude/queue.md}"
+extras="$(awk -v item="#$issue" '
+  previous && /^  Depends on:/ { print }
+  { previous = ($1 == "-" && $2 == item) }
+' "$queue")" || {
+  echo "#$issue unreadable (cannot check dependencies in $queue)"
+  exit 1
+}
+
 deps="$(
-  printf '%s\n' "$body" | tr -d '\r' |
-    grep -oiE 'depends on.*' |
-    sed -E 's/^[Dd][Ee][Pp][Ee][Nn][Dd][Ss] [Oo][Nn]//; s/\. .*$//' |
-    grep -oE '#[0-9]+' | tr -d '#' | sort -un
-)"
+  printf '%s\n' "$body" "$extras" | tr -d '\r' |
+    awk '
+      /^#+[[:space:]]/ {
+        section = (tolower($0) ~ /^#+[[:space:]]+depends on:?[[:space:]]*$/)
+        next
+      }
+      {
+        line = $0
+        if (!section) {
+          if (!match(tolower(line), /depends on/)) next
+          line = substr(line, RSTART + RLENGTH)
+          sub(/\. .*/, "", line)
+        }
+        while (match(line, /#[0-9]+/)) {
+          print substr(line, RSTART + 1, RLENGTH - 1)
+          line = substr(line, RSTART + RLENGTH)
+        }
+      }
+    ' | sort -un
+)" || {
+  echo "#$issue unreadable (cannot parse dependencies)"
+  exit 1
+}
 
 rc=0
 count=0

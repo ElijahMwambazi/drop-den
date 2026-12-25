@@ -18,7 +18,8 @@
 # full 40-character commit SHA. A commit's date says nothing about when it became the head, so
 # dates are not used. Post requests with the SHA in them.
 #
-# CI: only a conclusion of "success" counts as passed. "skipped" and "neutral" block, because a job
+# CI: the four GitHub Actions jobs in ci.yml are mandatory even if listed as optional.
+# For additional checks only a conclusion of "success" counts as passed. "skipped" and "neutral" block, because a job
 # that did not run verified nothing. List checks that are allowed to be skipped, by exact name and
 # comma-separated, in DROP_DEN_OPTIONAL_CHECKS.
 #
@@ -76,16 +77,29 @@ blockers=()
 waiting=()
 
 # CI on the head commit.
-runs="$(api "$repo_path/commits/$head/check-runs?per_page=100" --jq '.check_runs[] | [.name, .status, (.conclusion // "-")] | @tsv')"
+required_jobs=(backend frontend android tauri)
+runs="$(api "$repo_path/commits/$head/check-runs?per_page=100" --paginate --jq '.check_runs[] | [.name, .status, (.conclusion // "-"), (.app.slug // "-")] | @tsv')" || {
+  echo "ci     could not read check runs on $head"
+  echo "next   wait: check GitHub access and retry"
+  exit 1
+}
+reported=" "
 ci_ok=0 ci_bad=0 ci_wait=0
 bad_names=""
-while IFS=$'\t' read -r name status conclusion; do
+while IFS=$'\t' read -r name status conclusion app; do
   [ -z "$name" ] && continue
+  required=0
+  for job in "${required_jobs[@]}"; do
+    if [ "$name" = "$job" ]; then
+      required=1
+      if [ "$app" = github-actions ]; then reported+="$job "; fi
+    fi
+  done
   if [ "$status" != completed ]; then
     ci_wait=$((ci_wait + 1))
   elif [ "$conclusion" = success ]; then
     ci_ok=$((ci_ok + 1))
-  elif { [ "$conclusion" = skipped ] || [ "$conclusion" = neutral ]; } && [[ "$optional_checks" == *",$name,"* ]]; then
+  elif [ "$required" -eq 0 ] && { [ "$conclusion" = skipped ] || [ "$conclusion" = neutral ]; } && [[ "$optional_checks" == *",$name,"* ]]; then
     ci_ok=$((ci_ok + 1))
   else
     ci_bad=$((ci_bad + 1))
@@ -96,6 +110,11 @@ if [ -z "$runs" ]; then
   echo "ci     no check runs reported on the head commit"
   waiting+=("CI has not reported on $head")
 else
+  missing=""
+  for job in "${required_jobs[@]}"; do
+    [[ "$reported" == *" $job "* ]] || missing+=" $job"
+  done
+  [ -z "$missing" ] || waiting+=("missing required GitHub Actions jobs:$missing")
   echo "ci     $ci_ok passed, $ci_bad not passed, $ci_wait running${bad_names:+  (not passed:$bad_names)}"
   [ "$ci_bad" -gt 0 ] && blockers+=("CI did not pass:$bad_names (a skipped check is not a pass)")
   [ "$ci_wait" -gt 0 ] && waiting+=("CI is still running")
