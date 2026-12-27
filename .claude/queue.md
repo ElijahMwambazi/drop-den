@@ -109,7 +109,9 @@ The epic lists the open questions (scanner and server OS, proxy and certificate 
 - #54 Browser pilot with fictional documents and assigned staff (people run the acceptance tests; also needs the organisation's own go-ahead)
 - #57 Native Android readiness (a separate release; required before Office is enabled in the Android wrapper)
 - #55 Optional notification emails (after the pilot)
+  Depends on: #54
 - #56 Document requests (after the pilot)
+  Depends on: #54
 
 ## Deferred: Home features, independent of Office
 

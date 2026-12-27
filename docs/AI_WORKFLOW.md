@@ -33,10 +33,10 @@ Run your physical tests, then merge the pull request. Merging closes the issue, 
 `.claude/queue.md` follows epic #20. `/ship next` runs `scripts/ship-next.sh`, which decides what is ready; the model does not guess.
 
 - **Prerequisites come first.** Issues #1 and #5 (the host-claim fix on `fix/host-claim-loopback`) are listed under Prerequisites. While either is open, `/ship next` stops, names the open ones, and starts nothing. PR #59 closed both issues.
-- **Dependencies are all required.** An issue's `Depends on` sentence can list several issues, for example `Depends on #22, #23, #25, #29 and #43.` Every issue in that sentence or a `## Depends on` section must be closed. When an issue describes a prerequisite in prose, add an indented `  Depends on: #39 #40` line directly under its queue item, as for #21. Both numbered runs and `next` check these dependencies. `Part of`, `Refines` and other mentions are not dependencies.
+- **Dependencies are all required.** An issue's `Depends on` sentence can list several issues, for example `Depends on #22, #23, #25, #29 and #43.` Every issue in every such sentence or a `## Depends on` section must be closed. Multiple sentences on one line count. Long lists can wrap after a comma or `and`. When an issue describes a prerequisite in prose, add an indented `  Depends on: #39 #40` line directly under its queue item, as for #21. Both numbered runs and `next` check these dependencies. `Part of`, `Refines` and other mentions are not dependencies.
 - **Skipped, not stopped.** An item is skipped when it is closed, already has an open pull request (on an `ai/issue-<n>-*` branch, or saying `Closes #<n>`) or an `ai/issue-<n>-*` branch, is behind an open phase gate, or is waiting on an open dependency. The next ready item in file order is taken. If the pull request or remote branch lookup fails, selection stops to avoid duplicate work.
 - **Phase gates.** A `Requires: #a #b` line under a queue heading holds back that whole section until every issue named is closed. These are the architectural prerequisites (Home stability before Office, then isolation and identity contracts, then the transfer model, then the screens and deployment). Each gate follows the phase order in epic #20; edit `.claude/queue.md` when the epic changes, and run `scripts/ship-next.sh --check`.
-- **Deferred work is never taken by `next`.** It sits under `Deferred` headings: the human-led pilot (#54), the separate releases (#55, #56, #57), and the larger Home features (#13 to #16, #18, #19). Ship one deliberately with `/ship <number>`.
+- **Deferred work is never taken by `next`.** It sits under `Deferred` headings: the human-led pilot (#54), the separate releases (#55, #56, #57), and the larger Home features (#13 to #16, #18, #19). Ship one deliberately with `/ship <number>`. Issues #55 and #56 still require a closed pilot issue (#54).
 - **Explicit numbers.** `/ship <number>` skips the Prerequisites gate on purpose, so you can work by hand, but it still stops if the issue's own dependencies are open.
 
 Useful commands:
@@ -50,7 +50,7 @@ scripts/test-ship-next.sh       tests for the queue scripts, using a fake gh (no
 scripts/test-pr-status.sh       tests for pr-status.sh (needs jq)
 ```
 
-Run `--check` after editing the queue. If an issue's dependencies change on GitHub, `/ship next` still reads them live, so a stale order only means an item is skipped until its dependencies close.
+The backend CI job runs both script test suites. Run `--check` after editing the queue. If an issue's dependencies change on GitHub, `/ship next` still reads them live, so a stale order only means an item is skipped until its dependencies close.
 
 ## Approval gates
 

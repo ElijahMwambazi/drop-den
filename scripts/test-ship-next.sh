@@ -123,6 +123,24 @@ issue 5 closed "Fifth"
 out="$("$HERE/ship-next.sh")"
 rc=$?
 check "starts once both are closed" $([ "$rc" -eq 0 ] && has "READY 10 Ten" && echo 0 || echo 1)
+issue 6 open "Later dependency"
+issue 10 open "Ten" "Depends on #5. Refines #99. Depends on #6. See #77."
+out="$("$HERE/issue-deps.sh" 10)"
+rc=$?
+check "every dependency sentence counts, unrelated references do not" $([ "$rc" -eq 1 ] && has "#5 closed" && has "#6 open" && lacks "#99" && lacks "#77" && echo 0 || echo 1)
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "a later sentence blocks automatic selection" $([ "$rc" -eq 1 ] && has "waiting on #6" && lacks "READY" && echo 0 || echo 1)
+issue 6 closed "Later dependency"
+out="$("$HERE/ship-next.sh")"
+rc=$?
+check "closing the last dependency releases the item" $([ "$rc" -eq 0 ] && has "READY 10 Ten" && echo 0 || echo 1)
+issue 6 open "Later dependency"
+issue 10 open "Ten" $'Depends on #5 (e.g. storage),\n  #6. Refines #99.'
+out="$("$HERE/issue-deps.sh" 10)"
+rc=$?
+check "a wrapped list keeps dependencies after a parenthetical note" $([ "$rc" -eq 1 ] && has "#6 open" && lacks "#99" && echo 0 || echo 1)
+issue 10 open "Ten"
 rm -f "$FAKE_FX/5.state"
 out="$("$HERE/ship-next.sh")"
 rc=$?
@@ -246,6 +264,24 @@ issue 71 open "Ready"
 out="$("$HERE/ship-next.sh")"
 rc=$?
 check "ship-next holds back an item whose heading names an open dependency" $([ "$rc" -eq 0 ] && has "READY 71" && lacks "READY 70" && echo 0 || echo 1)
+
+echo "issue-deps.sh: post-pilot work in the shipped queue"
+cp "$HERE/../.claude/queue.md" "$tmp/queue.md" || exit 1
+for n in 55 56; do
+  issue "$n" open "After pilot" "Part of #20 · after pilot"
+  issue 54 open "Browser pilot"
+  out="$("$HERE/issue-deps.sh" "$n")"
+  rc=$?
+  check "explicit #$n waits for the pilot" $([ "$rc" -eq 1 ] && has "#54 open" && echo 0 || echo 1)
+  rm -f "$FAKE_FX/54.state"
+  out="$("$HERE/issue-deps.sh" "$n")"
+  rc=$?
+  check "explicit #$n blocks on unreadable pilot" $([ "$rc" -eq 1 ] && has "#54 unreadable" && echo 0 || echo 1)
+  issue 54 closed "Browser pilot"
+  out="$("$HERE/issue-deps.sh" "$n")"
+  rc=$?
+  check "explicit #$n clears after the pilot" $([ "$rc" -eq 0 ] && has "#54 closed" && echo 0 || echo 1)
+done
 
 echo "ship-next.sh: --check"
 reset_fx

@@ -3,9 +3,8 @@
 #
 #   scripts/issue-deps.sh <issue-number>
 #
-# A dependency is every #<number> in a sentence that starts with "Depends on" in the issue body, so
-# "Depends on #21, #40, #41 and #43." lists all four. The sentence ends at the first ". " or at the
-# end of the line. "Part of #20" and "Refines #23" are not dependencies.
+# Read every "Depends on" sentence, including multiple sentences on one line and lists wrapped
+# after a comma or "and". "Part of #20" and "Refines #23" are not dependencies.
 #
 # Also read Markdown "## Depends on" sections and explicit per-item dependencies in the queue.
 # Output: one "#<n> <open|closed|unreadable> <title>" line per dependency, or "no dependencies".
@@ -43,23 +42,44 @@ extras="$(awk -v item="#$issue" '
 deps="$(
   printf '%s\n' "$body" "$extras" | tr -d '\r' |
     awk '
+      function references(text) {
+        while (match(text, /#[0-9]+/)) {
+          print substr(text, RSTART + 1, RLENGTH - 1)
+          text = substr(text, RSTART + RLENGTH)
+        }
+      }
       /^#+[[:space:]]/ {
+        wrapped = 0
         # A bare "## Depends on" heading opens a section. Any other heading falls through to the
         # sentence parser below, so "## Depends on #12" still names its dependency.
         section = (tolower($0) ~ /^#+[[:space:]]+depends on:?[[:space:]]*$/)
         if (section) next
       }
+      section { references($0); next }
       {
-        line = $0
-        if (!section) {
-          if (!match(tolower(line), /depends on/)) next
-          line = substr(line, RSTART + RLENGTH)
-          sub(/\. .*/, "", line)
+        # Keep notes like "(e.g. storage)" together when splitting sentences.
+        line = ""
+        depth = 0
+        for (i = 1; i <= length($0); i++) {
+          c = substr($0, i, 1)
+          if (c == "(") depth++
+          if (c == ")" && depth > 0) depth--
+          line = line (depth && c == "." ? " " : c)
         }
-        while (match(line, /#[0-9]+/)) {
-          print substr(line, RSTART + 1, RLENGTH - 1)
-          line = substr(line, RSTART + RLENGTH)
+        count = split(line, sentences, /\.[[:space:]]+/)
+        for (i = 1; i <= count; i++) {
+          part = sentences[i]
+          if (i == 1 && wrapped && tolower(part) ~ /^[[:space:]]*(and[[:space:]]+)?#[0-9]/) {
+            references(part)
+          } else if (match(tolower(part), /depends[[:space:]]+on/)) {
+            references(substr(part, RSTART + RLENGTH))
+          } else {
+            wrapped = 0
+            continue
+          }
+          wrapped = (i == count && tolower(part) ~ /(,|[[:space:]]and)[[:space:]]*$/)
         }
+        if (!count) wrapped = 0
       }
     ' | sort -un
 )" || {
