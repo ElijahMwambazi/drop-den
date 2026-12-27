@@ -124,19 +124,47 @@ async fn records_dir(root: &Path) -> Option<PathBuf> {
     metadata.file_type().is_dir().then_some(dir)
 }
 
+/// Parses a record file. `Some(root_id)` only for a well-formed record whose transfer id is
+/// `transfer_id`.
+async fn read_record(path: &Path, transfer_id: &str) -> Option<String> {
+    let text = read_small_regular_file(path).await?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    (value["version"].as_u64() == Some(FORMAT_VERSION)
+        && value["transfer_id"].as_str() == Some(transfer_id))
+    .then(|| {
+        value["root_id"]
+            .as_str()
+            .filter(|id| is_uuid(id))
+            .map(str::to_owned)
+    })
+    .flatten()
+}
+
 async fn record_matches(root: &Path, root_id: &str, transfer_id: &str) -> bool {
     let Some(dir) = records_dir(root).await else {
         return false;
     };
-    let Some(text) = read_small_regular_file(&dir.join(transfer_id)).await else {
+    read_record(&dir.join(transfer_id), transfer_id)
+        .await
+        .is_some_and(|id| id == root_id)
+}
+
+/// True if `<root>/.drop-den-records` is a real directory holding only well-formed records
+/// (possibly from an interrupted adoption). Anything else in it is unknown.
+async fn records_dir_holds_only_records(root: &Path) -> bool {
+    let Some(dir) = records_dir(root).await else {
         return false;
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
         return false;
     };
-    value["version"].as_u64() == Some(FORMAT_VERSION)
-        && value["root_id"].as_str() == Some(root_id)
-        && value["transfer_id"].as_str() == Some(transfer_id)
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_uuid(&name) || read_record(&entry.path(), &name).await.is_none() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn write_record(root: &Path, root_id: &str, transfer_id: &str) -> io::Result<()> {
@@ -241,6 +269,10 @@ impl StorageRoot {
         let mut legacy = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Left by an interrupted earlier adoption; the retry rewrites its records.
+            if name == RECORDS_DIR && records_dir_holds_only_records(path).await {
+                continue;
+            }
             let is_known_dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir())
                 && inventory.get(&name).is_some_and(|stored_path| {
                     Path::new(stored_path).parent() == Some(entry.path().as_path())
@@ -388,9 +420,11 @@ the legacy storage migration steps in docs/SECURITY.md",
             return;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
-            let is_file = entry.file_type().await.is_ok_and(|kind| kind.is_file());
-            if is_file
-                && tokio::fs::symlink_metadata(self.path.join(entry.file_name()))
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Only a well-formed record for this root is ours to delete.
+            if is_uuid(&name)
+                && read_record(&entry.path(), &name).await.as_deref() == Some(self.id.as_str())
+                && tokio::fs::symlink_metadata(self.path.join(&name))
                     .await
                     .is_err()
             {
@@ -639,6 +673,65 @@ mod tests {
         assert!(!exists(&dir).await);
         assert!(!exists(&root.join(RECORDS_DIR).join(&new_id)).await);
         assert!(exists(&root.join(ROOT_MARKER)).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_adoption_is_resumed_on_the_next_start() {
+        let root = temp_root();
+        let id = Uuid::new_v4().to_string();
+        write(&root.join(&id).join("a.txt"), "data").await;
+        let inventory = inventory_of(&root, &id);
+        // A crash after records were written but before the marker.
+        write_record(&root, &Uuid::new_v4().to_string(), &id)
+            .await
+            .unwrap();
+        assert!(!exists(&root.join(ROOT_MARKER)).await);
+
+        let storage = StorageRoot::open(&root, &[], &inventory).await.unwrap();
+        assert!(record_matches(&root, &storage.id, &id).await);
+        assert!(exists(&root.join(&id).join("a.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrecognised_records_directory_blocks_adoption() {
+        let root = temp_root();
+        write(&root.join(RECORDS_DIR).join("notes.txt"), "mine").await;
+        assert!(StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .is_err());
+        assert!(exists(&root.join(RECORDS_DIR).join("notes.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_unrecognised_files_in_the_records_directory() {
+        let root = temp_root();
+        let storage = StorageRoot::for_tests(&root).await;
+        let id = Uuid::new_v4().to_string();
+        storage.create_transfer_dir(&id).await.unwrap();
+        let notes = root.join(RECORDS_DIR).join("notes.txt");
+        write(&notes, "mine").await;
+        let wrong_root = root.join(RECORDS_DIR).join(Uuid::new_v4().to_string());
+        let wrong_id = wrong_root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write(
+            &wrong_root,
+            &record_json(&Uuid::new_v4().to_string(), &wrong_id),
+        )
+        .await;
+        let garbage = root.join(RECORDS_DIR).join(Uuid::new_v4().to_string());
+        write(&garbage, "not a record").await;
+
+        storage.reconcile(&HashMap::new()).await;
+
+        assert!(exists(&notes).await);
+        assert!(exists(&wrong_root).await);
+        assert!(exists(&garbage).await);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
