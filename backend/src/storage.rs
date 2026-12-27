@@ -1,0 +1,594 @@
+//! Ownership of the transfer storage directory.
+//!
+//! `DROP_DEN_STORAGE_DIR` is operator input, so the backend must never assume that every entry
+//! inside it belongs to Drop Den. Destructive cleanup is therefore limited to entries it can
+//! prove it created:
+//!
+//! * The storage root carries a marker file (`.drop-den-storage`) holding a random root id. The
+//!   marker is written only into an empty directory, or into a legacy directory in which every
+//!   entry is a transfer the database already knows about. Any other non-empty unmarked
+//!   directory is refused, and nothing in it is touched.
+//! * Each transfer directory carries a record (`.drop-den-transfer`) naming the root id and the
+//!   transfer id. Only a direct, non-symlink child whose name and record both match is removed.
+//!
+//! A name that merely looks like a UUID or a ZIP file proves nothing and is always preserved.
+
+use crate::models::Transfer;
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub const ROOT_MARKER: &str = ".drop-den-storage";
+pub const TRANSFER_RECORD: &str = ".drop-den-transfer";
+const FORMAT_VERSION: u64 = 1;
+const MAX_RECORD_BYTES: u64 = 1024;
+
+#[derive(Debug)]
+pub enum StorageError {
+    /// The configured directory cannot safely be used. The message is safe to log.
+    Refused(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageError::Refused(reason) => write!(f, "{reason}"),
+            StorageError::Io(error) => write!(f, "storage directory error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<io::Error> for StorageError {
+    fn from(error: io::Error) -> Self {
+        StorageError::Io(error)
+    }
+}
+
+/// A verified storage root. Only `open` (and `for_tests`) can construct one.
+#[derive(Clone, Debug)]
+pub struct StorageRoot {
+    path: PathBuf,
+    id: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub removed: usize,
+    pub preserved_unknown: usize,
+    pub failed: usize,
+}
+
+fn refuse(reason: impl Into<String>) -> StorageError {
+    StorageError::Refused(reason.into())
+}
+
+fn marker_json(id: &str) -> String {
+    serde_json::json!({ "version": FORMAT_VERSION, "root_id": id }).to_string()
+}
+
+fn record_json(root_id: &str, transfer_id: &str) -> String {
+    serde_json::json!({ "version": FORMAT_VERSION, "root_id": root_id, "transfer_id": transfer_id })
+        .to_string()
+}
+
+fn is_uuid(name: &str) -> bool {
+    Uuid::parse_str(name).is_ok_and(|parsed| parsed.hyphenated().to_string() == name)
+}
+
+/// Reads a small regular file without following a symlink. `None` for anything else.
+async fn read_small_regular_file(path: &Path) -> Option<String> {
+    let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_RECORD_BYTES {
+        return None;
+    }
+    tokio::fs::read_to_string(path).await.ok()
+}
+
+async fn read_marker(root: &Path) -> Result<Option<String>, StorageError> {
+    let path = root.join(ROOT_MARKER);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let parsed = read_small_regular_file(&path)
+        .await
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let id = parsed.as_ref().and_then(|value| {
+        (value["version"].as_u64() == Some(FORMAT_VERSION))
+            .then(|| value["root_id"].as_str())
+            .flatten()
+            .filter(|id| is_uuid(id))
+            .map(str::to_owned)
+    });
+    id.map(Some).ok_or_else(|| {
+        refuse(format!(
+            "the storage directory has a {ROOT_MARKER} file that is not a valid Drop Den marker; refusing to use it"
+        ))
+    })
+}
+
+async fn record_matches(dir: &Path, root_id: &str, transfer_id: &str) -> bool {
+    let Some(text) = read_small_regular_file(&dir.join(TRANSFER_RECORD)).await else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    value["version"].as_u64() == Some(FORMAT_VERSION)
+        && value["root_id"].as_str() == Some(root_id)
+        && value["transfer_id"].as_str() == Some(transfer_id)
+}
+
+async fn write_record(dir: &Path, root_id: &str, transfer_id: &str) -> io::Result<()> {
+    let path = dir.join(TRANSFER_RECORD);
+    // Never write through a symlink planted at the record path.
+    if let Ok(metadata) = tokio::fs::symlink_metadata(&path).await {
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transfer record path is not a regular file",
+            ));
+        }
+        tokio::fs::remove_file(&path).await?;
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .await?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, record_json(root_id, transfer_id).as_bytes())
+        .await?;
+    tokio::io::AsyncWriteExt::flush(&mut file).await
+}
+
+impl StorageRoot {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Validates the configured directory and returns a root that cleanup may act on.
+    ///
+    /// `known` is the transfers already in the database, used only to recognise a legacy
+    /// installation. `protected` lists paths (the data directory and database) that must not
+    /// sit inside the storage root. Nothing is deleted here. A directory that is refused is left
+    /// exactly as it was found, except that a missing directory is created.
+    pub async fn open(
+        path: &Path,
+        protected: &[&Path],
+        known: &HashMap<String, Transfer>,
+    ) -> Result<Self, StorageError> {
+        match tokio::fs::symlink_metadata(path).await {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(refuse(
+                    "the storage directory is a symbolic link; refusing to use it",
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(refuse("the storage path exists but is not a directory"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tokio::fs::create_dir_all(path).await?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        let canonical = tokio::fs::canonicalize(path).await?;
+        if canonical.parent().is_none() {
+            return Err(refuse("the storage directory is the filesystem root"));
+        }
+        for protected_path in protected {
+            let protected_canonical = match tokio::fs::canonicalize(protected_path).await {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if protected_canonical.starts_with(&canonical) {
+                return Err(refuse(
+                    "the storage directory contains the Drop Den data or database; use a separate directory",
+                ));
+            }
+        }
+
+        if let Some(id) = read_marker(path).await? {
+            return Ok(Self {
+                path: path.to_path_buf(),
+                id,
+            });
+        }
+        Self::adopt(path, known).await
+    }
+
+    /// First use of an unmarked directory. Only an empty directory, or one holding nothing but
+    /// transfers the database already owns, may be adopted automatically.
+    async fn adopt(path: &Path, known: &HashMap<String, Transfer>) -> Result<Self, StorageError> {
+        let mut entries = tokio::fs::read_dir(path).await?;
+        let mut legacy = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_known_dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir())
+                && known.get(&name).is_some_and(|transfer| {
+                    Path::new(&transfer.stored_path).parent() == Some(entry.path().as_path())
+                });
+            if !is_known_dir {
+                return Err(refuse(
+                    "the storage directory is not empty and is not a Drop Den storage directory. \
+Nothing was changed or deleted. Point DROP_DEN_STORAGE_DIR at an empty directory, or follow \
+the legacy storage migration steps in docs/SECURITY.md",
+                ));
+            }
+            legacy.push(name);
+        }
+
+        let id = Uuid::new_v4().to_string();
+        // Records first, marker last: a crash in between leaves an unmarked directory that the
+        // next start adopts the same way.
+        for name in &legacy {
+            write_record(&path.join(name), &id, name).await?;
+        }
+        let mut marker = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path.join(ROOT_MARKER))
+            .await?;
+        tokio::io::AsyncWriteExt::write_all(&mut marker, marker_json(&id).as_bytes()).await?;
+        tokio::io::AsyncWriteExt::flush(&mut marker).await?;
+        if !legacy.is_empty() {
+            tracing::info!(
+                transfers = legacy.len(),
+                "marked existing transfer storage as owned by Drop Den"
+            );
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            id,
+        })
+    }
+
+    /// Creates `<root>/<transfer_id>` with its ownership record.
+    pub async fn create_transfer_dir(&self, transfer_id: &str) -> io::Result<PathBuf> {
+        if !is_uuid(transfer_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "transfer id is not a UUID",
+            ));
+        }
+        let dir = self.path.join(transfer_id);
+        tokio::fs::create_dir(&dir).await?;
+        if let Err(error) = write_record(&dir, &self.id, transfer_id).await {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(error);
+        }
+        Ok(dir)
+    }
+
+    /// True only for a direct, non-symlink child directory of this root that carries a record
+    /// for this root and for its own name.
+    async fn owns_transfer_dir(&self, dir: &Path) -> bool {
+        if dir.parent() != Some(self.path.as_path()) {
+            return false;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        if !is_uuid(name) {
+            return false;
+        }
+        match tokio::fs::symlink_metadata(dir).await {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            _ => return false,
+        }
+        record_matches(dir, &self.id, name).await
+    }
+
+    /// Removes one transfer's directory if, and only if, this root owns it.
+    pub async fn remove_transfer_dir(&self, dir: &Path) -> bool {
+        if !self.owns_transfer_dir(dir).await {
+            tracing::warn!("refusing to remove a directory this storage root does not own");
+            return false;
+        }
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => {
+                tracing::warn!(error = %error, "failed to remove transfer directory");
+                false
+            }
+        }
+    }
+
+    /// Removes owned transfer directories the database no longer references. Every other entry
+    /// is preserved; a single sanitised warning reports how many.
+    pub async fn reconcile(&self, known: &HashMap<String, Transfer>) -> ReconcileReport {
+        let known_ids = known.keys().map(String::as_str).collect::<HashSet<_>>();
+        let known_dirs = known
+            .values()
+            .filter_map(|transfer| Path::new(&transfer.stored_path).parent())
+            .collect::<HashSet<_>>();
+        let mut report = ReconcileReport::default();
+        let Ok(mut entries) = tokio::fs::read_dir(&self.path).await else {
+            return report;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ROOT_MARKER {
+                continue;
+            }
+            if known_ids.contains(name.as_str()) || known_dirs.contains(path.as_path()) {
+                continue;
+            }
+            if self.owns_transfer_dir(&path).await {
+                if self.remove_transfer_dir(&path).await {
+                    report.removed += 1;
+                } else {
+                    report.failed += 1;
+                }
+            } else {
+                report.preserved_unknown += 1;
+            }
+        }
+        if report.preserved_unknown > 0 {
+            tracing::warn!(
+                count = report.preserved_unknown,
+                "left entries in the storage directory that Drop Den cannot prove it created"
+            );
+        }
+        report
+    }
+
+    #[cfg(test)]
+    pub async fn for_tests(path: &Path) -> Self {
+        Self::open(path, &[], &HashMap::new())
+            .await
+            .expect("test storage root")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::TransferStatus;
+    use chrono::Utc;
+
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!("drop-den-storage-test-{}", Uuid::new_v4()))
+    }
+
+    fn known_transfer(root: &Path, id: &str) -> Transfer {
+        let now = Utc::now();
+        Transfer {
+            id: id.to_owned(),
+            filename: "a.txt".into(),
+            mime_type: "text/plain".into(),
+            size: 1,
+            sender_device_id: None,
+            target_device_id: None,
+            status: TransferStatus::Available,
+            stored_path: root.join(id).join("a.txt").to_string_lossy().into_owned(),
+            created_at: now,
+            expires_at: now + chrono::Duration::hours(1),
+        }
+    }
+
+    async fn write(path: &Path, text: &str) {
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(path, text).await.unwrap();
+    }
+
+    async fn exists(path: &Path) -> bool {
+        tokio::fs::symlink_metadata(path).await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn empty_directory_is_adopted_and_marked() {
+        let root = temp_root();
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap();
+        assert!(exists(&root.join(ROOT_MARKER)).await);
+        // A second start reuses the same marker.
+        let first = read_marker(&root).await.unwrap();
+        StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(first, read_marker(&root).await.unwrap());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_non_empty_directory_is_refused_and_untouched() {
+        let root = temp_root();
+        write(&root.join("notes.txt"), "keep").await;
+        write(&root.join(Uuid::new_v4().to_string()).join("a.txt"), "keep").await;
+        let error = StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::Refused(_)));
+        assert!(!exists(&root.join(ROOT_MARKER)).await);
+        assert!(exists(&root.join("notes.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_directory_of_known_transfers_is_adopted_with_records() {
+        let root = temp_root();
+        let id = Uuid::new_v4().to_string();
+        write(&root.join(&id).join("a.txt"), "data").await;
+        let known = HashMap::from([(id.clone(), known_transfer(&root, &id))]);
+        let storage = StorageRoot::open(&root, &[], &known).await.unwrap();
+        assert!(record_matches(&root.join(&id), &storage.id, &id).await);
+        assert!(exists(&root.join(&id).join("a.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_directory_with_one_unknown_entry_is_refused() {
+        let root = temp_root();
+        let id = Uuid::new_v4().to_string();
+        write(&root.join(&id).join("a.txt"), "data").await;
+        write(&root.join("Documents").join("report.txt"), "mine").await;
+        let known = HashMap::from([(id.clone(), known_transfer(&root, &id))]);
+        assert!(StorageRoot::open(&root, &[], &known).await.is_err());
+        assert!(!exists(&root.join(ROOT_MARKER)).await);
+        assert!(!exists(&root.join(&id).join(TRANSFER_RECORD)).await);
+        assert!(exists(&root.join("Documents").join("report.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_marker_is_refused() {
+        for content in ["", "not json", r#"{"version":2,"root_id":"x"}"#] {
+            let root = temp_root();
+            write(&root.join(ROOT_MARKER), content).await;
+            assert!(StorageRoot::open(&root, &[], &HashMap::new())
+                .await
+                .is_err());
+            tokio::fs::remove_dir_all(root).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinked_root_or_marker_is_refused() {
+        let base = temp_root();
+        let real = base.join("real");
+        tokio::fs::create_dir_all(&real).await.unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(StorageRoot::open(&link, &[], &HashMap::new())
+            .await
+            .is_err());
+
+        let marker_target = base.join("elsewhere");
+        write(&marker_target, &marker_json(&Uuid::new_v4().to_string())).await;
+        let root = base.join("root");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        std::os::unix::fs::symlink(&marker_target, root.join(ROOT_MARKER)).unwrap();
+        assert!(StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .is_err());
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_containing_the_database_is_refused() {
+        let base = temp_root();
+        let database = base.join("drop-den.sqlite");
+        write(&database, "db").await;
+        let error = StorageRoot::open(&base, &[database.as_path()], &HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::Refused(_)));
+        assert!(exists(&database).await);
+        assert!(!exists(&base.join(ROOT_MARKER)).await);
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_removes_only_owned_orphans() {
+        let root = temp_root();
+        let storage = StorageRoot::for_tests(&root).await;
+
+        let kept_id = Uuid::new_v4().to_string();
+        let kept_dir = storage.create_transfer_dir(&kept_id).await.unwrap();
+        write(&kept_dir.join("a.txt"), "live").await;
+        let known = HashMap::from([(kept_id.clone(), known_transfer(&root, &kept_id))]);
+
+        let orphan_id = Uuid::new_v4().to_string();
+        let orphan = storage.create_transfer_dir(&orphan_id).await.unwrap();
+        write(&orphan.join("a.txt"), "orphan").await;
+
+        // Unowned lookalikes and unrelated files.
+        let bare_uuid = root.join(Uuid::new_v4().to_string());
+        write(&bare_uuid.join("a.txt"), "other").await;
+        let other_root = Uuid::new_v4().to_string();
+        let foreign_id = Uuid::new_v4().to_string();
+        let foreign = root.join(&foreign_id);
+        write(&foreign.join("a.txt"), "other").await;
+        write(
+            &foreign.join(TRANSFER_RECORD),
+            &record_json(&other_root, &foreign_id),
+        )
+        .await;
+        let mismatched_id = Uuid::new_v4().to_string();
+        let mismatched = root.join(&mismatched_id);
+        write(&mismatched.join("a.txt"), "other").await;
+        write(
+            &mismatched.join(TRANSFER_RECORD),
+            &record_json(&storage.id, &Uuid::new_v4().to_string()),
+        )
+        .await;
+        let zip = root.join(format!(".download-{}.zip", Uuid::new_v4()));
+        write(&zip, "zip").await;
+        let inbox = root.join("inbox");
+        write(&inbox.join("keep.txt"), "mine").await;
+        let loose = root.join("report.docx");
+        write(&loose, "mine").await;
+
+        let report = storage.reconcile(&known).await;
+
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.preserved_unknown, 6);
+        assert!(!exists(&orphan).await);
+        assert!(exists(&kept_dir.join("a.txt")).await);
+        for preserved in [&bare_uuid, &foreign, &mismatched, &zip, &inbox, &loose] {
+            assert!(exists(preserved).await, "{preserved:?} must survive");
+        }
+        assert!(exists(&root.join(ROOT_MARKER)).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_never_follows_a_symlink() {
+        let base = temp_root();
+        let root = base.join("root");
+        let storage = StorageRoot::for_tests(&root).await;
+        let outside = base.join("outside");
+        write(&outside.join("keep.txt"), "mine").await;
+        let id = Uuid::new_v4().to_string();
+        std::os::unix::fs::symlink(&outside, root.join(&id)).unwrap();
+        storage.reconcile(&HashMap::new()).await;
+        assert!(exists(&outside.join("keep.txt")).await);
+        assert!(!storage.remove_transfer_dir(&root.join(&id)).await);
+        assert!(exists(&outside.join("keep.txt")).await);
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_transfer_dir_refuses_unowned_or_foreign_paths() {
+        let base = temp_root();
+        let root = base.join("root");
+        let storage = StorageRoot::for_tests(&root).await;
+        let unowned = root.join(Uuid::new_v4().to_string());
+        write(&unowned.join("a.txt"), "x").await;
+        let outside = base.join("outside");
+        write(&outside.join("a.txt"), "x").await;
+        let nested_id = Uuid::new_v4().to_string();
+        let owned = storage.create_transfer_dir(&nested_id).await.unwrap();
+        let nested = owned.join("nested");
+        write(&nested.join("a.txt"), "x").await;
+
+        assert!(!storage.remove_transfer_dir(&unowned).await);
+        assert!(!storage.remove_transfer_dir(&outside).await);
+        assert!(!storage.remove_transfer_dir(&root).await);
+        assert!(!storage.remove_transfer_dir(&nested).await);
+        assert!(!storage.remove_transfer_dir(&owned.join("..")).await);
+        for path in [&unowned, &outside, &nested, &owned] {
+            assert!(exists(path).await, "{path:?} must survive");
+        }
+        assert!(storage.remove_transfer_dir(&owned).await);
+        tokio::fs::remove_dir_all(base).await.unwrap();
+    }
+}

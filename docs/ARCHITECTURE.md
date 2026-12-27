@@ -63,7 +63,9 @@ The raw join PIN exists only in runtime memory. The raw session token exists
 only in the successful pairing response and client storage.
 
 Files remain under the configured transfer directory. Startup removes expired
-or missing metadata and orphaned storage. Migration 005 invalidates legacy
+or missing metadata and orphaned storage that carries Drop Den's ownership
+record; entries it cannot prove it created are preserved (see
+`SECURITY.md`, "Storage ownership"). Migration 005 invalidates legacy
 device-ID credentials and requires re-pairing.
 
 ## Delivery variants

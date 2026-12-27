@@ -1,6 +1,5 @@
-use crate::{db, models::Transfer, state::AppState, transfer_policy};
+use crate::{db, routes::transfers::remove_transfer_files, state::AppState, transfer_policy};
 use chrono::Utc;
-use std::path::PathBuf;
 use tokio::time::{self, Duration};
 
 const CLEANUP_INTERVAL_SECONDS: u64 = 5 * 60;
@@ -11,13 +10,13 @@ pub fn spawn_expired_transfer_cleanup(state: AppState) {
 
         loop {
             interval.tick().await;
-            cleanup_expired_transfers(state.clone()).await;
+            run_expired_transfer_cleanup(state.clone()).await;
             cleanup_expired_messages(state.clone()).await;
         }
     });
 }
 
-async fn cleanup_expired_transfers(state: AppState) {
+pub(crate) async fn run_expired_transfer_cleanup(state: AppState) {
     let now = Utc::now();
 
     let expired_transfers = {
@@ -49,27 +48,13 @@ async fn cleanup_expired_transfers(state: AppState) {
     }
 
     for transfer in expired_transfers {
-        remove_transfer_files(&transfer).await;
+        remove_transfer_files(&state.storage, &transfer).await;
 
         let host_id = state.host_device_id.read().await.clone();
         if let Some(device_ids) = transfer_policy::event_devices(&transfer, host_id.as_deref()) {
             state.broadcast_to("transfer_deleted", &transfer, device_ids);
         } else {
             state.broadcast_all("transfer_deleted", &transfer);
-        }
-    }
-}
-
-async fn remove_transfer_files(transfer: &Transfer) {
-    let path = PathBuf::from(&transfer.stored_path);
-
-    if let Some(parent) = path.parent() {
-        if let Err(error) = tokio::fs::remove_dir_all(parent).await {
-            tracing::warn!(
-                transfer_id = %transfer.id,
-                error = %error,
-                "failed to remove expired transfer directory"
-            );
         }
     }
 }

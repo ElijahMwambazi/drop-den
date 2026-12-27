@@ -6,6 +6,7 @@ use crate::{
     db,
     models::{DownloadGrant, Transfer, TransferStatus},
     state::{AppState, DownloadScope, DownloadTicket},
+    storage::StorageRoot,
     transfer_policy,
 };
 use axum::{
@@ -82,8 +83,9 @@ pub async fn upload_transfer(
     let _upload_guard = state.upload_lock.lock().await;
     let transfer_ttl_seconds = *state.transfer_ttl_seconds.read().await as i64;
     let transfer_id = Uuid::new_v4().to_string();
-    let transfer_dir = state.storage_dir.join(&transfer_id);
-    fs::create_dir_all(&transfer_dir)
+    let transfer_dir = state
+        .storage
+        .create_transfer_dir(&transfer_id)
         .await
         .map_err(storage_error_status)?;
 
@@ -100,7 +102,7 @@ pub async fn upload_transfer(
     let transfer = match result {
         Ok(transfer) => transfer,
         Err(status) => {
-            let _ = fs::remove_dir_all(&transfer_dir).await;
+            state.storage.remove_transfer_dir(&transfer_dir).await;
             return Err(status);
         }
     };
@@ -276,13 +278,14 @@ pub async fn upload_local_paths(
                 .unwrap_or("upload.bin"),
         );
         let transfer_id = Uuid::new_v4().to_string();
-        let transfer_dir = state.storage_dir.join(&transfer_id);
-        fs::create_dir_all(&transfer_dir)
+        let transfer_dir = state
+            .storage
+            .create_transfer_dir(&transfer_id)
             .await
             .map_err(storage_error_status)?;
         let file_path = transfer_dir.join(&filename);
         if let Err(error) = fs::copy(&source_path, &file_path).await {
-            let _ = fs::remove_dir_all(&transfer_dir).await;
+            state.storage.remove_transfer_dir(&transfer_dir).await;
             return Err(storage_error_status(error));
         }
         let created_at = Utc::now();
@@ -303,7 +306,7 @@ pub async fn upload_local_paths(
             expires_at: created_at + Duration::seconds(transfer_ttl_seconds),
         };
         if let Err(status) = persist_and_publish_transfer(&state, &transfer).await {
-            remove_transfer_files(&transfer).await;
+            remove_transfer_files(&state.storage, &transfer).await;
             return Err(status);
         }
         created.push(transfer);
@@ -384,7 +387,8 @@ pub async fn download_all_transfers(
     transfers.sort_by_key(|transfer| transfer.created_at);
 
     let zip_path = state
-        .storage_dir
+        .storage
+        .path()
         .join(format!(".download-{}.zip", Uuid::new_v4()));
     let build_path = zip_path.clone();
     let build_result = tokio::task::spawn_blocking(move || build_zip(&build_path, &transfers))
@@ -481,7 +485,7 @@ pub async fn delete_transfer(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     state.transfers.write().await.remove(&id);
-    remove_transfer_files(&transfer).await;
+    remove_transfer_files(&state.storage, &transfer).await;
     publish_transfer_event(&state, "transfer_deleted", &transfer).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -504,7 +508,7 @@ pub async fn delete_all_transfers(
     })?;
     let deleted_count = removed.len();
     for transfer in removed {
-        remove_transfer_files(&transfer).await;
+        remove_transfer_files(&state.storage, &transfer).await;
     }
     state.broadcast_all(
         "transfers_cleared",
@@ -741,9 +745,10 @@ fn zip_error_status(error: zip::result::ZipError) -> StatusCode {
     }
 }
 
-pub(crate) async fn remove_transfer_files(transfer: &Transfer) {
-    if let Some(parent) = PathBuf::from(&transfer.stored_path).parent() {
-        let _ = fs::remove_dir_all(parent).await;
+/// Removes a transfer's directory, but only if the storage root owns it.
+pub(crate) async fn remove_transfer_files(storage: &StorageRoot, transfer: &Transfer) {
+    if let Some(parent) = FsPath::new(&transfer.stored_path).parent() {
+        storage.remove_transfer_dir(parent).await;
     }
 }
 

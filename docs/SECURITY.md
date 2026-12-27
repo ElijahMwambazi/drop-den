@@ -20,7 +20,37 @@ its live connection.
 Migration `005_device_session_tokens.sql` deliberately removes legacy devices,
 messages, and transfers because older device IDs were usable as credentials.
 After upgrade, every device must pair again. Orphaned legacy transfer files are
-removed during startup.
+no longer removed automatically; see "Storage ownership".
+
+## Storage ownership
+
+`DROP_DEN_STORAGE_DIR` is operator input, so startup never assumes that
+everything in it belongs to Drop Den. Cleanup deletes only what it can prove it
+created:
+
+- The storage directory holds a `.drop-den-storage` marker with a random root
+  id. The marker is written only into an empty directory, or into a legacy
+  directory in which every entry is a transfer the database already lists.
+  Any other non-empty directory without a marker, a marker that is invalid or
+  a symbolic link, a symlinked storage directory, the filesystem root, and a
+  directory that contains the data directory or database are all refused. The
+  server stops at startup and changes nothing.
+- Each transfer directory holds a `.drop-den-transfer` record naming the root id
+  and its own UUID. Startup reconciliation and every regular removal (expiry,
+  delete, device removal) delete only a direct, non-symlink child with a
+  matching record. A UUID-looking directory, a `.download-*.zip` file or any
+  other entry without that record is preserved, and startup logs how many
+  were left in place (never their names).
+- The legacy `inbox` directory in the data directory is no longer deleted. A
+  warning asks the operator to remove it by hand.
+
+Upgrading an existing installation: if the storage directory holds only
+transfers the database lists, startup adopts it automatically and keeps every
+file. If it also holds orphaned or unrelated entries, startup refuses with an
+explanatory error and deletes nothing. Stop the server, move those entries to
+another location (or delete them yourself once you have checked them), then
+start it again. Alternatively point `DROP_DEN_STORAGE_DIR` at a new empty
+directory; transfers in the old one are short-lived and are not carried over.
 
 ## Claiming the host role
 
