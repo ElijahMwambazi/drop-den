@@ -55,15 +55,17 @@ async fn main() -> anyhow::Result<()> {
     );
     }
 
-    let persisted_state = db::load_persisted_runtime_state(&db).await?;
-    // Verify ownership of the storage directory before anything in it can be deleted. A
-    // directory that is not ours stops the server here without being modified.
+    // Verify ownership of the storage directory before anything in it can be deleted, and before
+    // loading state prunes expired rows, so the full inventory is still available to recognise
+    // a legacy directory. A directory that is not ours stops the server here, unmodified.
+    let transfer_inventory = db::transfer_inventory(&db).await?;
     let storage = storage::StorageRoot::open(
         &storage_dir,
         &[data_dir.as_path(), database_path.as_path()],
-        &persisted_state.transfers,
+        &transfer_inventory,
     )
     .await?;
+    let persisted_state = db::load_persisted_runtime_state(&db).await?;
     storage.reconcile(&persisted_state.transfers).await;
 
     let state = AppState::new(AppStateInit {
@@ -1934,6 +1936,41 @@ mod tests {
         assert!(test.state.transfers.read().await.is_empty());
         assert!(unowned.join("unrelated.txt").exists());
         assert!(outside.join("unrelated.txt").exists());
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_inventory_keeps_rows_that_loading_prunes() {
+        let test = test_app().await;
+        let id = Uuid::new_v4().to_string();
+        let expired = Transfer {
+            id: id.clone(),
+            filename: "a.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size: 1,
+            sender_device_id: None,
+            target_device_id: None,
+            status: TransferStatus::Available,
+            stored_path: test
+                .state
+                .storage
+                .path()
+                .join(&id)
+                .join("a.txt")
+                .to_string_lossy()
+                .to_string(),
+            created_at: Utc::now() - Duration::hours(2),
+            expires_at: Utc::now() - Duration::hours(1),
+        };
+        db::insert_transfer(&test.state.db, &expired).await.unwrap();
+
+        let inventory = db::transfer_inventory(&test.state.db).await.unwrap();
+        assert!(inventory.contains_key(&id));
+        let loaded = db::load_persisted_runtime_state(&test.state.db)
+            .await
+            .unwrap();
+        assert!(loaded.transfers.is_empty());
         test.state.db.close().await;
         tokio::fs::remove_dir_all(test.root).await.unwrap();
     }

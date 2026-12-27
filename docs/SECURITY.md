@@ -35,8 +35,12 @@ created:
   a symbolic link, a symlinked storage directory, the filesystem root, and a
   directory that contains the data directory or database are all refused. The
   server stops at startup and changes nothing.
-- Each transfer directory holds a `.drop-den-transfer` record naming the root id
-  and its own UUID. Startup reconciliation and every regular removal (expiry,
+- Each transfer directory has a record, `.drop-den-records/<transfer id>` in the
+  storage directory, naming the root id and the transfer's UUID. Records sit
+  beside transfer directories, never inside them, so a client-chosen filename
+  cannot collide with one. Legacy adoption uses the database's full transfer
+  list, read before expired or missing rows are pruned, and never touches
+  payload files. Startup reconciliation and every regular removal (expiry,
   delete, device removal) delete only a direct, non-symlink child with a
   matching record. A UUID-looking directory, a `.download-*.zip` file or any
   other entry without that record is preserved, and startup logs how many

@@ -8,8 +8,11 @@
 //!   marker is written only into an empty directory, or into a legacy directory in which every
 //!   entry is a transfer the database already knows about. Any other non-empty unmarked
 //!   directory is refused, and nothing in it is touched.
-//! * Each transfer directory carries a record (`.drop-den-transfer`) naming the root id and the
-//!   transfer id. Only a direct, non-symlink child whose name and record both match is removed.
+//! * Each transfer directory has a record, `<root>/.drop-den-records/<transfer id>`, naming the
+//!   root id and the transfer id. Records live beside the transfer directories, never inside
+//!   them, because a transfer directory holds a client-chosen filename and a payload could
+//!   otherwise collide with, or overwrite, its own record. Only a direct, non-symlink child whose
+//!   name and record both match is removed.
 //!
 //! A name that merely looks like a UUID or a ZIP file proves nothing and is always preserved.
 
@@ -22,7 +25,7 @@ use std::{
 use uuid::Uuid;
 
 pub const ROOT_MARKER: &str = ".drop-den-storage";
-pub const TRANSFER_RECORD: &str = ".drop-den-transfer";
+pub const RECORDS_DIR: &str = ".drop-den-records";
 const FORMAT_VERSION: u64 = 1;
 const MAX_RECORD_BYTES: u64 = 1024;
 
@@ -114,8 +117,18 @@ async fn read_marker(root: &Path) -> Result<Option<String>, StorageError> {
     })
 }
 
-async fn record_matches(dir: &Path, root_id: &str, transfer_id: &str) -> bool {
-    let Some(text) = read_small_regular_file(&dir.join(TRANSFER_RECORD)).await else {
+/// The records directory, or `None` if it is missing or is not a real directory.
+async fn records_dir(root: &Path) -> Option<PathBuf> {
+    let dir = root.join(RECORDS_DIR);
+    let metadata = tokio::fs::symlink_metadata(&dir).await.ok()?;
+    metadata.file_type().is_dir().then_some(dir)
+}
+
+async fn record_matches(root: &Path, root_id: &str, transfer_id: &str) -> bool {
+    let Some(dir) = records_dir(root).await else {
+        return false;
+    };
+    let Some(text) = read_small_regular_file(&dir.join(transfer_id)).await else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -126,8 +139,22 @@ async fn record_matches(dir: &Path, root_id: &str, transfer_id: &str) -> bool {
         && value["transfer_id"].as_str() == Some(transfer_id)
 }
 
-async fn write_record(dir: &Path, root_id: &str, transfer_id: &str) -> io::Result<()> {
-    let path = dir.join(TRANSFER_RECORD);
+async fn write_record(root: &Path, root_id: &str, transfer_id: &str) -> io::Result<()> {
+    let dir = root.join(RECORDS_DIR);
+    match tokio::fs::symlink_metadata(&dir).await {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "records path is not a directory",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            tokio::fs::create_dir(&dir).await?
+        }
+        Err(error) => return Err(error),
+    }
+    let path = dir.join(transfer_id);
     // Never write through a symlink planted at the record path.
     if let Ok(metadata) = tokio::fs::symlink_metadata(&path).await {
         if !metadata.file_type().is_file() {
@@ -155,14 +182,15 @@ impl StorageRoot {
 
     /// Validates the configured directory and returns a root that cleanup may act on.
     ///
-    /// `known` is the transfers already in the database, used only to recognise a legacy
-    /// installation. `protected` lists paths (the data directory and database) that must not
+    /// `inventory` maps every transfer id in the database to its stored path, including rows
+    /// that startup is about to prune as expired or missing. It is used only to recognise a
+    /// legacy installation. `protected` lists paths (the data directory and database) that must not
     /// sit inside the storage root. Nothing is deleted here. A directory that is refused is left
     /// exactly as it was found, except that a missing directory is created.
     pub async fn open(
         path: &Path,
         protected: &[&Path],
-        known: &HashMap<String, Transfer>,
+        inventory: &HashMap<String, String>,
     ) -> Result<Self, StorageError> {
         match tokio::fs::symlink_metadata(path).await {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -203,19 +231,19 @@ impl StorageRoot {
                 id,
             });
         }
-        Self::adopt(path, known).await
+        Self::adopt(path, inventory).await
     }
 
     /// First use of an unmarked directory. Only an empty directory, or one holding nothing but
     /// transfers the database already owns, may be adopted automatically.
-    async fn adopt(path: &Path, known: &HashMap<String, Transfer>) -> Result<Self, StorageError> {
+    async fn adopt(path: &Path, inventory: &HashMap<String, String>) -> Result<Self, StorageError> {
         let mut entries = tokio::fs::read_dir(path).await?;
         let mut legacy = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_known_dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir())
-                && known.get(&name).is_some_and(|transfer| {
-                    Path::new(&transfer.stored_path).parent() == Some(entry.path().as_path())
+                && inventory.get(&name).is_some_and(|stored_path| {
+                    Path::new(stored_path).parent() == Some(entry.path().as_path())
                 });
             if !is_known_dir {
                 return Err(refuse(
@@ -231,7 +259,7 @@ the legacy storage migration steps in docs/SECURITY.md",
         // Records first, marker last: a crash in between leaves an unmarked directory that the
         // next start adopts the same way.
         for name in &legacy {
-            write_record(&path.join(name), &id, name).await?;
+            write_record(path, &id, name).await?;
         }
         let mut marker = tokio::fs::OpenOptions::new()
             .write(true)
@@ -262,8 +290,8 @@ the legacy storage migration steps in docs/SECURITY.md",
         }
         let dir = self.path.join(transfer_id);
         tokio::fs::create_dir(&dir).await?;
-        if let Err(error) = write_record(&dir, &self.id, transfer_id).await {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+        if let Err(error) = write_record(&self.path, &self.id, transfer_id).await {
+            let _ = tokio::fs::remove_dir(&dir).await;
             return Err(error);
         }
         Ok(dir)
@@ -285,7 +313,7 @@ the legacy storage migration steps in docs/SECURITY.md",
             Ok(metadata) if metadata.file_type().is_dir() => {}
             _ => return false,
         }
-        record_matches(dir, &self.id, name).await
+        record_matches(&self.path, &self.id, name).await
     }
 
     /// Removes one transfer's directory if, and only if, this root owns it.
@@ -295,13 +323,19 @@ the legacy storage migration steps in docs/SECURITY.md",
             return false;
         }
         match tokio::fs::remove_dir_all(dir).await {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::warn!(error = %error, "failed to remove transfer directory");
-                false
+                return false;
             }
         }
+        if let Some(name) = dir.file_name() {
+            if let Some(records) = records_dir(&self.path).await {
+                let _ = tokio::fs::remove_file(records.join(name)).await;
+            }
+        }
+        true
     }
 
     /// Removes owned transfer directories the database no longer references. Every other entry
@@ -319,7 +353,7 @@ the legacy storage migration steps in docs/SECURITY.md",
         while let Ok(Some(entry)) = entries.next_entry().await {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ROOT_MARKER {
+            if name == ROOT_MARKER || name == RECORDS_DIR {
                 continue;
             }
             if known_ids.contains(name.as_str()) || known_dirs.contains(path.as_path()) {
@@ -335,6 +369,7 @@ the legacy storage migration steps in docs/SECURITY.md",
                 report.preserved_unknown += 1;
             }
         }
+        self.remove_stale_records().await;
         if report.preserved_unknown > 0 {
             tracing::warn!(
                 count = report.preserved_unknown,
@@ -342,6 +377,26 @@ the legacy storage migration steps in docs/SECURITY.md",
             );
         }
         report
+    }
+
+    /// Deletes records whose transfer directory no longer exists.
+    async fn remove_stale_records(&self) {
+        let Some(records) = records_dir(&self.path).await else {
+            return;
+        };
+        let Ok(mut entries) = tokio::fs::read_dir(&records).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let is_file = entry.file_type().await.is_ok_and(|kind| kind.is_file());
+            if is_file
+                && tokio::fs::symlink_metadata(self.path.join(entry.file_name()))
+                    .await
+                    .is_err()
+            {
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
     }
 
     #[cfg(test)]
@@ -376,6 +431,13 @@ mod tests {
             created_at: now,
             expires_at: now + chrono::Duration::hours(1),
         }
+    }
+
+    fn inventory_of(root: &Path, id: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            id.to_owned(),
+            root.join(id).join("a.txt").to_string_lossy().into_owned(),
+        )])
     }
 
     async fn write(path: &Path, text: &str) {
@@ -425,9 +487,9 @@ mod tests {
         let root = temp_root();
         let id = Uuid::new_v4().to_string();
         write(&root.join(&id).join("a.txt"), "data").await;
-        let known = HashMap::from([(id.clone(), known_transfer(&root, &id))]);
-        let storage = StorageRoot::open(&root, &[], &known).await.unwrap();
-        assert!(record_matches(&root.join(&id), &storage.id, &id).await);
+        let inventory = inventory_of(&root, &id);
+        let storage = StorageRoot::open(&root, &[], &inventory).await.unwrap();
+        assert!(record_matches(&root, &storage.id, &id).await);
         assert!(exists(&root.join(&id).join("a.txt")).await);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -438,10 +500,10 @@ mod tests {
         let id = Uuid::new_v4().to_string();
         write(&root.join(&id).join("a.txt"), "data").await;
         write(&root.join("Documents").join("report.txt"), "mine").await;
-        let known = HashMap::from([(id.clone(), known_transfer(&root, &id))]);
-        assert!(StorageRoot::open(&root, &[], &known).await.is_err());
+        let inventory = inventory_of(&root, &id);
+        assert!(StorageRoot::open(&root, &[], &inventory).await.is_err());
         assert!(!exists(&root.join(ROOT_MARKER)).await);
-        assert!(!exists(&root.join(&id).join(TRANSFER_RECORD)).await);
+        assert!(!exists(&root.join(RECORDS_DIR)).await);
         assert!(exists(&root.join("Documents").join("report.txt")).await);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
@@ -517,7 +579,7 @@ mod tests {
         let foreign = root.join(&foreign_id);
         write(&foreign.join("a.txt"), "other").await;
         write(
-            &foreign.join(TRANSFER_RECORD),
+            &root.join(RECORDS_DIR).join(&foreign_id),
             &record_json(&other_root, &foreign_id),
         )
         .await;
@@ -525,7 +587,7 @@ mod tests {
         let mismatched = root.join(&mismatched_id);
         write(&mismatched.join("a.txt"), "other").await;
         write(
-            &mismatched.join(TRANSFER_RECORD),
+            &root.join(RECORDS_DIR).join(&mismatched_id),
             &record_json(&storage.id, &Uuid::new_v4().to_string()),
         )
         .await;
@@ -546,6 +608,50 @@ mod tests {
             assert!(exists(preserved).await, "{preserved:?} must survive");
         }
         assert!(exists(&root.join(ROOT_MARKER)).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn payload_named_like_a_record_neither_breaks_adoption_nor_removal() {
+        // Legacy transfer whose client-chosen filename equals the old in-directory record name.
+        let root = temp_root();
+        let id = Uuid::new_v4().to_string();
+        write(&root.join(&id).join(".drop-den-transfer"), "payload").await;
+        let inventory = HashMap::from([(
+            id.clone(),
+            root.join(&id)
+                .join(".drop-den-transfer")
+                .to_string_lossy()
+                .into_owned(),
+        )]);
+        let storage = StorageRoot::open(&root, &[], &inventory).await.unwrap();
+        let payload = tokio::fs::read_to_string(root.join(&id).join(".drop-den-transfer"))
+            .await
+            .unwrap();
+        assert_eq!(payload, "payload");
+
+        // New upload with the same filename: the payload cannot clobber the record.
+        let new_id = Uuid::new_v4().to_string();
+        let dir = storage.create_transfer_dir(&new_id).await.unwrap();
+        write(&dir.join(".drop-den-transfer"), "overwritten").await;
+        write(&dir.join(".drop-den-storage"), "overwritten").await;
+        assert!(storage.remove_transfer_dir(&dir).await);
+        assert!(!exists(&dir).await);
+        assert!(!exists(&root.join(RECORDS_DIR).join(&new_id)).await);
+        assert!(exists(&root.join(ROOT_MARKER)).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_records_are_pruned_by_reconcile() {
+        let root = temp_root();
+        let storage = StorageRoot::for_tests(&root).await;
+        let id = Uuid::new_v4().to_string();
+        let dir = storage.create_transfer_dir(&id).await.unwrap();
+        tokio::fs::remove_dir(&dir).await.unwrap();
+        assert!(exists(&root.join(RECORDS_DIR).join(&id)).await);
+        storage.reconcile(&HashMap::new()).await;
+        assert!(!exists(&root.join(RECORDS_DIR).join(&id)).await);
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
