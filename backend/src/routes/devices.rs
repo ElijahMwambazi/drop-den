@@ -429,7 +429,7 @@ pub async fn reset_desktop_data(
     *state.join_pin_hash.write().await = new_pin_hash;
 
     for transfer in removed_transfers {
-        super::transfers::remove_transfer_files(&transfer).await;
+        super::transfers::remove_transfer_files(&state.storage, &transfer).await;
     }
 
     state.broadcast_and_disconnect("desktop_reset", &serde_json::json!({}), std::iter::empty());
@@ -459,7 +459,7 @@ async fn remove_transfers_targeted_to(state: &AppState, device_id: &str) -> Resu
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
         state.transfers.write().await.remove(&transfer.id);
-        super::transfers::remove_transfer_files(&transfer).await;
+        super::transfers::remove_transfer_files(&state.storage, &transfer).await;
 
         let host_id = state.host_device_id.read().await.clone();
         let audience = [

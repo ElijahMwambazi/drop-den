@@ -428,6 +428,23 @@ async fn load_messages(pool: &SqlitePool) -> anyhow::Result<Vec<Message>> {
     Ok(messages)
 }
 
+/// Every transfer row as `id -> stored_path`, without pruning expired or missing ones. Used to
+/// recognise a legacy storage directory before startup cleans stale rows.
+pub async fn transfer_inventory(pool: &SqlitePool) -> anyhow::Result<HashMap<String, String>> {
+    let rows = sqlx::query("SELECT id, stored_path FROM transfers")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.get::<String, _>("id"),
+                row.get::<String, _>("stored_path"),
+            )
+        })
+        .collect())
+}
+
 async fn load_transfers(pool: &SqlitePool) -> anyhow::Result<HashMap<String, Transfer>> {
     let rows = sqlx::query(
         r#"

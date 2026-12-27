@@ -2,6 +2,7 @@ use crate::{
     models::{Device, Message, Transfer, WsEvent},
     rate_limit::RateLimiter,
     settings::ResourceLimits,
+    storage::StorageRoot,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -9,7 +10,6 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::Arc,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -47,7 +47,7 @@ pub struct AppState {
     /// Development only: trust `X-Forwarded-For` from a loopback peer (the Vite proxy).
     pub trust_forwarded_for: bool,
     pub limits: ResourceLimits,
-    pub storage_dir: PathBuf,
+    pub storage: StorageRoot,
     pub db: SqlitePool,
     pub join_pin: Arc<RwLock<String>>,
     pub join_pin_hash: Arc<RwLock<String>>,
@@ -74,7 +74,7 @@ pub struct AppStateInit {
     pub desktop_mode: bool,
     pub trust_forwarded_for: bool,
     pub limits: ResourceLimits,
-    pub storage_dir: PathBuf,
+    pub storage: StorageRoot,
     pub db: SqlitePool,
     pub join_pin: String,
     pub join_pin_hash: String,
@@ -92,7 +92,7 @@ impl AppState {
             desktop_mode,
             trust_forwarded_for,
             limits,
-            storage_dir,
+            storage,
             db,
             join_pin,
             join_pin_hash,
@@ -109,7 +109,7 @@ impl AppState {
             desktop_mode,
             trust_forwarded_for,
             limits,
-            storage_dir,
+            storage,
             db,
             join_pin: Arc::new(RwLock::new(join_pin)),
             join_pin_hash: Arc::new(RwLock::new(join_pin_hash)),

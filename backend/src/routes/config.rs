@@ -39,7 +39,7 @@ pub async fn config(
     let desktop_paths = if mode == "desktop" && is_host_device && is_loopback {
         Some(DesktopPaths {
             data_dir: std::env::var("DROP_DEN_DATA_DIR").ok(),
-            storage_dir: Some(state.storage_dir.to_string_lossy().to_string()),
+            storage_dir: Some(state.storage.path().to_string_lossy().to_string()),
             database_path: std::env::var("DROP_DEN_DATABASE_PATH").ok(),
         })
     } else {

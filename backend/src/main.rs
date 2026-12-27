@@ -7,6 +7,7 @@ mod rate_limit;
 mod routes;
 mod settings;
 mod state;
+mod storage;
 mod test_hooks;
 mod transfer_policy;
 mod ws;
@@ -42,11 +43,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&data_dir).await?;
 
     let storage_dir = configured_storage_dir(&data_dir);
-    tokio::fs::create_dir_all(&storage_dir).await?;
 
     let database_path = configured_database_path(&data_dir);
-    let db = db::connect_database(database_path).await?;
-    remove_legacy_inbox_files(&data_dir).await;
+    let db = db::connect_database(database_path.clone()).await?;
+    warn_about_legacy_inbox(&data_dir).await;
 
     if should_reset_host() {
         db::reset_host_device(&db).await?;
@@ -55,14 +55,24 @@ async fn main() -> anyhow::Result<()> {
     );
     }
 
+    // Verify ownership of the storage directory before anything in it can be deleted, and before
+    // loading state prunes expired rows, so the full inventory is still available to recognise
+    // a legacy directory. A directory that is not ours stops the server here, unmodified.
+    let transfer_inventory = db::transfer_inventory(&db).await?;
+    let storage = storage::StorageRoot::open(
+        &storage_dir,
+        &[data_dir.as_path(), database_path.as_path()],
+        &transfer_inventory,
+    )
+    .await?;
     let persisted_state = db::load_persisted_runtime_state(&db).await?;
-    reconcile_transfer_storage(&storage_dir, &persisted_state.transfers).await;
+    storage.reconcile(&persisted_state.transfers).await;
 
     let state = AppState::new(AppStateInit {
         desktop_mode: std::env::var("DROP_DEN_MODE").ok().as_deref() == Some("desktop"),
         trust_forwarded_for: is_development_mode(),
         limits: settings::ResourceLimits::from_environment(),
-        storage_dir,
+        storage,
         db,
         join_pin: persisted_state.join_pin,
         join_pin_hash: persisted_state.join_pin_hash,
@@ -199,50 +209,16 @@ fn build_app(state: AppState, frontend_dist: PathBuf) -> Router {
         .with_state(state)
 }
 
-async fn remove_legacy_inbox_files(data_dir: &std::path::Path) {
-    let path = data_dir.join("inbox");
-    match tokio::fs::remove_dir_all(&path).await {
-        Ok(()) => tracing::info!("removed legacy shared inbox storage"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(error = %error, "failed to remove legacy shared inbox storage")
-        }
-    }
-}
-
-async fn reconcile_transfer_storage(
-    storage_dir: &std::path::Path,
-    transfers: &std::collections::HashMap<String, crate::models::Transfer>,
-) {
-    let expected = transfers
-        .values()
-        .filter_map(|transfer| {
-            std::path::Path::new(&transfer.stored_path)
-                .parent()
-                .map(std::path::Path::to_path_buf)
-        })
-        .collect::<std::collections::HashSet<_>>();
-    let Ok(mut entries) = tokio::fs::read_dir(storage_dir).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let path = entry.path();
-        if expected.contains(&path) {
-            continue;
-        }
-        let result = if entry
-            .file_type()
-            .await
-            .map(|kind| kind.is_dir())
-            .unwrap_or(false)
-        {
-            tokio::fs::remove_dir_all(path).await
-        } else {
-            tokio::fs::remove_file(path).await
-        };
-        if let Err(error) = result {
-            tracing::warn!(error = %error, "failed to remove orphaned transfer storage");
-        }
+/// Older versions kept shared files in `<data dir>/inbox`. Nothing proves that a directory with
+/// that name is ours, so it is reported and never removed.
+async fn warn_about_legacy_inbox(data_dir: &std::path::Path) {
+    if tokio::fs::symlink_metadata(data_dir.join("inbox"))
+        .await
+        .is_ok()
+    {
+        tracing::warn!(
+            "found a legacy 'inbox' directory in the data directory. It is not removed automatically; review it and delete it yourself if it is no longer needed."
+        );
     }
 }
 
@@ -404,7 +380,7 @@ mod tests {
     ) -> TestApp {
         let root = std::env::temp_dir().join(format!("drop-den-test-{}", Uuid::new_v4()));
         let storage_dir = root.join("transfers");
-        tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+        let storage = storage::StorageRoot::for_tests(&storage_dir).await;
 
         let pool = db::connect_database(root.join("drop-den.sqlite"))
             .await
@@ -414,7 +390,7 @@ mod tests {
             desktop_mode,
             trust_forwarded_for,
             limits,
-            storage_dir,
+            storage,
             db: pool,
             join_pin: persisted.join_pin,
             join_pin_hash: persisted.join_pin_hash,
@@ -543,8 +519,12 @@ mod tests {
         status: TransferStatus,
         payload: &[u8],
     ) -> Transfer {
-        let transfer_dir = test.state.storage_dir.join(id);
-        tokio::fs::create_dir_all(&transfer_dir).await.unwrap();
+        let transfer_dir = test.state.storage.create_transfer_dir(id).await.unwrap();
+        test.state
+            .storage
+            .register_payload(&transfer_dir, "private.txt")
+            .await
+            .unwrap();
         let stored_path = transfer_dir.join("private.txt");
         tokio::fs::write(&stored_path, payload).await.unwrap();
         let transfer = Transfer {
@@ -1270,7 +1250,7 @@ mod tests {
         let other = other.unwrap();
         seed_transfer(
             &test,
-            "joined-private",
+            "00000000-0000-4000-8000-000000000001",
             &host.id,
             Some(&joined.id),
             TransferStatus::Pending,
@@ -1307,7 +1287,7 @@ mod tests {
             .transfers
             .read()
             .await
-            .contains_key("joined-private"));
+            .contains_key("00000000-0000-4000-8000-000000000001"));
         assert!(test.state.devices.read().await.contains_key(&host.id));
         assert!(test.state.devices.read().await.contains_key(&other.id));
 
@@ -1327,14 +1307,23 @@ mod tests {
         let (_, other) = register(&test.app, "Other", Some(&pin)).await;
         let other = other.unwrap();
 
-        let transfer_dir = test.state.storage_dir.join("targeted-transfer");
-        tokio::fs::create_dir_all(&transfer_dir).await.unwrap();
+        let transfer_dir = test
+            .state
+            .storage
+            .create_transfer_dir("00000000-0000-4000-8000-000000000003")
+            .await
+            .unwrap();
+        test.state
+            .storage
+            .register_payload(&transfer_dir, "private.txt")
+            .await
+            .unwrap();
         let stored_path = transfer_dir.join("private.txt");
         tokio::fs::write(&stored_path, b"private payload")
             .await
             .unwrap();
         let transfer = Transfer {
-            id: "targeted-transfer".to_string(),
+            id: "00000000-0000-4000-8000-000000000003".to_string(),
             filename: "private.txt".to_string(),
             mime_type: "text/plain".to_string(),
             size: 15,
@@ -1359,7 +1348,7 @@ mod tests {
             .clone()
             .oneshot(authorized_request(
                 "PATCH",
-                "/api/transfers/targeted-transfer/accept",
+                "/api/transfers/00000000-0000-4000-8000-000000000003/accept",
                 &other.session_token,
             ))
             .await
@@ -1371,7 +1360,7 @@ mod tests {
             .clone()
             .oneshot(authorized_request(
                 "PATCH",
-                "/api/transfers/targeted-transfer/accept",
+                "/api/transfers/00000000-0000-4000-8000-000000000003/accept",
                 &target.session_token,
             ))
             .await
@@ -1384,7 +1373,7 @@ mod tests {
                 .clone()
                 .oneshot(authorized_request(
                     "GET",
-                    "/api/transfers/targeted-transfer/download",
+                    "/api/transfers/00000000-0000-4000-8000-000000000003/download",
                     &allowed_device.session_token,
                 ))
                 .await
@@ -1397,7 +1386,7 @@ mod tests {
             .clone()
             .oneshot(authorized_request(
                 "GET",
-                "/api/transfers/targeted-transfer/download",
+                "/api/transfers/00000000-0000-4000-8000-000000000003/download",
                 &other.session_token,
             ))
             .await
@@ -1611,7 +1600,7 @@ mod tests {
         let other = other.unwrap();
         seed_transfer(
             &test,
-            "private-policy",
+            "00000000-0000-4000-8000-000000000002",
             &host.id,
             Some(&target.id),
             TransferStatus::Accepted,
@@ -1649,8 +1638,14 @@ mod tests {
             .contains(test.root.to_string_lossy().as_ref()));
 
         for (method, path) in [
-            ("GET", "/api/transfers/private-policy/download"),
-            ("DELETE", "/api/transfers/private-policy"),
+            (
+                "GET",
+                "/api/transfers/00000000-0000-4000-8000-000000000002/download",
+            ),
+            (
+                "DELETE",
+                "/api/transfers/00000000-0000-4000-8000-000000000002",
+            ),
         ] {
             let response = test
                 .app
@@ -1666,7 +1661,7 @@ mod tests {
             .clone()
             .oneshot(authorized_json_request(
                 "POST",
-                "/api/transfers/private-policy/download-ticket",
+                "/api/transfers/00000000-0000-4000-8000-000000000002/download-ticket",
                 &target.session_token,
                 json!({}),
             ))
@@ -1680,7 +1675,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::get(format!(
-                    "/api/transfers/private-policy/download?ticket={ticket}"
+                    "/api/transfers/00000000-0000-4000-8000-000000000002/download?ticket={ticket}"
                 ))
                 .body(Body::empty())
                 .unwrap(),
@@ -1889,6 +1884,103 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
 
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_inbox_directory_is_never_deleted() {
+        let test = test_app().await;
+        let inbox = test.root.join("inbox");
+        tokio::fs::create_dir_all(&inbox).await.unwrap();
+        tokio::fs::write(inbox.join("unrelated.txt"), b"mine")
+            .await
+            .unwrap();
+
+        warn_about_legacy_inbox(&test.root).await;
+
+        assert!(inbox.join("unrelated.txt").exists());
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn regular_removal_and_expiry_preserve_unowned_directories() {
+        let test = test_app().await;
+        let unowned = test.state.storage.path().join(Uuid::new_v4().to_string());
+        tokio::fs::create_dir_all(&unowned).await.unwrap();
+        tokio::fs::write(unowned.join("unrelated.txt"), b"mine")
+            .await
+            .unwrap();
+        let outside = test.root.join("outside");
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(outside.join("unrelated.txt"), b"mine")
+            .await
+            .unwrap();
+
+        for directory in [&unowned, &outside] {
+            let transfer = Transfer {
+                id: Uuid::new_v4().to_string(),
+                filename: "unrelated.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                size: 4,
+                sender_device_id: None,
+                target_device_id: None,
+                status: TransferStatus::Available,
+                stored_path: directory
+                    .join("unrelated.txt")
+                    .to_string_lossy()
+                    .to_string(),
+                created_at: Utc::now(),
+                expires_at: Utc::now() - Duration::hours(1),
+            };
+            test.state
+                .transfers
+                .write()
+                .await
+                .insert(transfer.id.clone(), transfer);
+        }
+
+        cleanup::run_expired_transfer_cleanup(test.state.clone()).await;
+
+        assert!(test.state.transfers.read().await.is_empty());
+        assert!(unowned.join("unrelated.txt").exists());
+        assert!(outside.join("unrelated.txt").exists());
+        test.state.db.close().await;
+        tokio::fs::remove_dir_all(test.root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn transfer_inventory_keeps_rows_that_loading_prunes() {
+        let test = test_app().await;
+        let id = Uuid::new_v4().to_string();
+        let expired = Transfer {
+            id: id.clone(),
+            filename: "a.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size: 1,
+            sender_device_id: None,
+            target_device_id: None,
+            status: TransferStatus::Available,
+            stored_path: test
+                .state
+                .storage
+                .path()
+                .join(&id)
+                .join("a.txt")
+                .to_string_lossy()
+                .to_string(),
+            created_at: Utc::now() - Duration::hours(2),
+            expires_at: Utc::now() - Duration::hours(1),
+        };
+        db::insert_transfer(&test.state.db, &expired).await.unwrap();
+
+        let inventory = db::transfer_inventory(&test.state.db).await.unwrap();
+        assert!(inventory.contains_key(&id));
+        let loaded = db::load_persisted_runtime_state(&test.state.db)
+            .await
+            .unwrap();
+        assert!(loaded.transfers.is_empty());
         test.state.db.close().await;
         tokio::fs::remove_dir_all(test.root).await.unwrap();
     }
