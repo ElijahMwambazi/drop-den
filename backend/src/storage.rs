@@ -12,7 +12,11 @@
 //!   root id and the transfer id. Records live beside the transfer directories, never inside
 //!   them, because a transfer directory holds a client-chosen filename and a payload could
 //!   otherwise collide with, or overwrite, its own record. Only a direct, non-symlink child whose
-//!   name and record both match is removed.
+//!   name and record both match is a candidate.
+//! * Removal is limited to the transfer's own payload: the record also names the one file
+//!   Drop Den put in that directory. Removing a transfer deletes that file and then the
+//!   directory only if it is empty. Anything else found inside (a sibling file, a nested
+//!   directory, a payload that cannot be established) is preserved and counted, never deleted.
 //!
 //! A name that merely looks like a UUID or a ZIP file proves nothing and is always preserved.
 
@@ -64,7 +68,6 @@ pub struct StorageRoot {
 pub struct ReconcileReport {
     pub removed: usize,
     pub preserved_unknown: usize,
-    pub failed: usize,
 }
 
 fn refuse(reason: impl Into<String>) -> StorageError {
@@ -75,9 +78,24 @@ fn marker_json(id: &str) -> String {
     serde_json::json!({ "version": FORMAT_VERSION, "root_id": id }).to_string()
 }
 
-fn record_json(root_id: &str, transfer_id: &str) -> String {
-    serde_json::json!({ "version": FORMAT_VERSION, "root_id": root_id, "transfer_id": transfer_id })
-        .to_string()
+fn record_json(root_id: &str, transfer_id: &str, payload: Option<&str>) -> String {
+    serde_json::json!({
+        "version": FORMAT_VERSION,
+        "root_id": root_id,
+        "transfer_id": transfer_id,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+/// A payload is a single plain file name inside the transfer directory.
+fn valid_payload_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+struct Record {
+    root_id: String,
+    payload: Option<String>,
 }
 
 fn is_uuid(name: &str) -> bool {
@@ -124,29 +142,39 @@ async fn records_dir(root: &Path) -> Option<PathBuf> {
     metadata.file_type().is_dir().then_some(dir)
 }
 
-/// Parses a record file. `Some(root_id)` only for a well-formed record whose transfer id is
-/// `transfer_id`.
-async fn read_record(path: &Path, transfer_id: &str) -> Option<String> {
+/// Parses a record file. `Some` only for a well-formed record whose transfer id is
+/// `transfer_id`. An unusable payload name reads as "no payload".
+async fn read_record(path: &Path, transfer_id: &str) -> Option<Record> {
     let text = read_small_regular_file(path).await?;
     let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    (value["version"].as_u64() == Some(FORMAT_VERSION)
-        && value["transfer_id"].as_str() == Some(transfer_id))
-    .then(|| {
-        value["root_id"]
-            .as_str()
-            .filter(|id| is_uuid(id))
-            .map(str::to_owned)
-    })
-    .flatten()
+    if value["version"].as_u64() != Some(FORMAT_VERSION)
+        || value["transfer_id"].as_str() != Some(transfer_id)
+    {
+        return None;
+    }
+    let root_id = value["root_id"]
+        .as_str()
+        .filter(|id| is_uuid(id))?
+        .to_owned();
+    let payload = value["payload"]
+        .as_str()
+        .filter(|name| valid_payload_name(name))
+        .map(str::to_owned);
+    Some(Record { root_id, payload })
 }
 
-async fn record_matches(root: &Path, root_id: &str, transfer_id: &str) -> bool {
-    let Some(dir) = records_dir(root).await else {
-        return false;
-    };
-    read_record(&dir.join(transfer_id), transfer_id)
-        .await
-        .is_some_and(|id| id == root_id)
+async fn read_root_record(root: &Path, transfer_id: &str) -> Option<Record> {
+    let dir = records_dir(root).await?;
+    read_record(&dir.join(transfer_id), transfer_id).await
+}
+
+/// True for an empty regular file named `.gitkeep`, the placeholder the repository ships in
+/// its default storage directory.
+async fn is_empty_gitkeep(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == ".gitkeep")
+        && tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.file_type().is_file() && metadata.len() == 0)
 }
 
 /// True if `<root>/.drop-den-records` is a real directory holding only well-formed records
@@ -167,7 +195,12 @@ async fn records_dir_holds_only_records(root: &Path) -> bool {
     true
 }
 
-async fn write_record(root: &Path, root_id: &str, transfer_id: &str) -> io::Result<()> {
+async fn write_record(
+    root: &Path,
+    root_id: &str,
+    transfer_id: &str,
+    payload: Option<&str>,
+) -> io::Result<()> {
     let dir = root.join(RECORDS_DIR);
     match tokio::fs::symlink_metadata(&dir).await {
         Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -198,8 +231,11 @@ async fn write_record(root: &Path, root_id: &str, transfer_id: &str) -> io::Resu
         .create_new(true)
         .open(&path)
         .await?;
-    tokio::io::AsyncWriteExt::write_all(&mut file, record_json(root_id, transfer_id).as_bytes())
-        .await?;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut file,
+        record_json(root_id, transfer_id, payload).as_bytes(),
+    )
+    .await?;
     tokio::io::AsyncWriteExt::flush(&mut file).await
 }
 
@@ -273,6 +309,11 @@ impl StorageRoot {
             if name == RECORDS_DIR && records_dir_holds_only_records(path).await {
                 continue;
             }
+            // The repository ships an empty `.gitkeep` in its default storage directory. It is
+            // neither evidence of ownership nor a reason to refuse, and it is never touched.
+            if is_empty_gitkeep(&entry.path()).await {
+                continue;
+            }
             let is_known_dir = entry.file_type().await.is_ok_and(|kind| kind.is_dir())
                 && inventory.get(&name).is_some_and(|stored_path| {
                     Path::new(stored_path).parent() == Some(entry.path().as_path())
@@ -284,14 +325,20 @@ Nothing was changed or deleted. Point DROP_DEN_STORAGE_DIR at an empty directory
 the legacy storage migration steps in docs/SECURITY.md",
                 ));
             }
-            legacy.push(name);
+            let payload = inventory
+                .get(&name)
+                .and_then(|stored_path| Path::new(stored_path).file_name())
+                .and_then(|file| file.to_str())
+                .filter(|file| valid_payload_name(file))
+                .map(str::to_owned);
+            legacy.push((name, payload));
         }
 
         let id = Uuid::new_v4().to_string();
         // Records first, marker last: a crash in between leaves an unmarked directory that the
         // next start adopts the same way.
-        for name in &legacy {
-            write_record(path, &id, name).await?;
+        for (name, payload) in &legacy {
+            write_record(path, &id, name, payload.as_deref()).await?;
         }
         let mut marker = tokio::fs::OpenOptions::new()
             .write(true)
@@ -322,50 +369,81 @@ the legacy storage migration steps in docs/SECURITY.md",
         }
         let dir = self.path.join(transfer_id);
         tokio::fs::create_dir(&dir).await?;
-        if let Err(error) = write_record(&self.path, &self.id, transfer_id).await {
+        if let Err(error) = write_record(&self.path, &self.id, transfer_id, None).await {
             let _ = tokio::fs::remove_dir(&dir).await;
             return Err(error);
         }
         Ok(dir)
     }
 
-    /// True only for a direct, non-symlink child directory of this root that carries a record
-    /// for this root and for its own name.
-    async fn owns_transfer_dir(&self, dir: &Path) -> bool {
+    /// The record of a direct, non-symlink child directory of this root that carries a record for
+    /// this root and for its own name. `None` for anything else.
+    async fn owned_record(&self, dir: &Path) -> Option<Record> {
         if dir.parent() != Some(self.path.as_path()) {
-            return false;
+            return None;
         }
-        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
+        let name = dir.file_name()?.to_str()?;
         if !is_uuid(name) {
-            return false;
+            return None;
         }
         match tokio::fs::symlink_metadata(dir).await {
             Ok(metadata) if metadata.file_type().is_dir() => {}
-            _ => return false,
+            _ => return None,
         }
-        record_matches(&self.path, &self.id, name).await
+        read_root_record(&self.path, name)
+            .await
+            .filter(|record| record.root_id == self.id)
     }
 
-    /// Removes one transfer's directory if, and only if, this root owns it.
+    /// Names the single file Drop Den stores in a transfer directory, so removal can be limited
+    /// to it. Call before writing the file.
+    pub async fn register_payload(&self, dir: &Path, filename: &str) -> io::Result<()> {
+        if !valid_payload_name(filename) || self.owned_record(dir).await.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot register a payload for this directory",
+            ));
+        }
+        let name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        write_record(&self.path, &self.id, name, Some(filename)).await
+    }
+
+    /// Removes one transfer's payload and then its directory, if, and only if, this root owns
+    /// the directory. Only the payload named in the record is deleted. The directory is removed
+    /// only when it is then empty; anything else in it is preserved. Returns whether the
+    /// directory is gone.
     pub async fn remove_transfer_dir(&self, dir: &Path) -> bool {
-        if !self.owns_transfer_dir(dir).await {
+        let Some(record) = self.owned_record(dir).await else {
             tracing::warn!("refusing to remove a directory this storage root does not own");
             return false;
+        };
+        if let Some(payload) = &record.payload {
+            let payload_path = dir.join(payload);
+            if tokio::fs::symlink_metadata(&payload_path)
+                .await
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+            {
+                if let Err(error) = tokio::fs::remove_file(&payload_path).await {
+                    tracing::warn!(error = %error, "failed to remove transfer payload");
+                    return false;
+                }
+            }
         }
-        match tokio::fs::remove_dir_all(dir).await {
+        match tokio::fs::remove_dir(dir).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(error = %error, "failed to remove transfer directory");
+            Err(_) => {
+                tracing::warn!(
+                    "kept a transfer directory that holds files Drop Den did not store there"
+                );
                 return false;
             }
         }
-        if let Some(name) = dir.file_name() {
-            if let Some(records) = records_dir(&self.path).await {
-                let _ = tokio::fs::remove_file(records.join(name)).await;
-            }
+        if let (Some(name), Some(records)) = (dir.file_name(), records_dir(&self.path).await) {
+            let _ = tokio::fs::remove_file(records.join(name)).await;
         }
         true
     }
@@ -391,12 +469,11 @@ the legacy storage migration steps in docs/SECURITY.md",
             if known_ids.contains(name.as_str()) || known_dirs.contains(path.as_path()) {
                 continue;
             }
-            if self.owns_transfer_dir(&path).await {
-                if self.remove_transfer_dir(&path).await {
-                    report.removed += 1;
-                } else {
-                    report.failed += 1;
-                }
+            if is_empty_gitkeep(&path).await {
+                continue;
+            }
+            if self.owned_record(&path).await.is_some() && self.remove_transfer_dir(&path).await {
+                report.removed += 1;
             } else {
                 report.preserved_unknown += 1;
             }
@@ -405,7 +482,7 @@ the legacy storage migration steps in docs/SECURITY.md",
         if report.preserved_unknown > 0 {
             tracing::warn!(
                 count = report.preserved_unknown,
-                "left entries in the storage directory that Drop Den cannot prove it created"
+                "left entries in the storage directory that Drop Den cannot prove it created or that hold other files"
             );
         }
         report
@@ -423,7 +500,9 @@ the legacy storage migration steps in docs/SECURITY.md",
             let name = entry.file_name().to_string_lossy().into_owned();
             // Only a well-formed record for this root is ours to delete.
             if is_uuid(&name)
-                && read_record(&entry.path(), &name).await.as_deref() == Some(self.id.as_str())
+                && read_record(&entry.path(), &name)
+                    .await
+                    .is_some_and(|record| record.root_id == self.id)
                 && tokio::fs::symlink_metadata(self.path.join(&name))
                     .await
                     .is_err()
@@ -465,6 +544,12 @@ mod tests {
             created_at: now,
             expires_at: now + chrono::Duration::hours(1),
         }
+    }
+
+    async fn record_matches(root: &Path, root_id: &str, transfer_id: &str) -> bool {
+        read_root_record(root, transfer_id)
+            .await
+            .is_some_and(|record| record.root_id == root_id)
     }
 
     fn inventory_of(root: &Path, id: &str) -> HashMap<String, String> {
@@ -603,6 +688,7 @@ mod tests {
 
         let orphan_id = Uuid::new_v4().to_string();
         let orphan = storage.create_transfer_dir(&orphan_id).await.unwrap();
+        storage.register_payload(&orphan, "a.txt").await.unwrap();
         write(&orphan.join("a.txt"), "orphan").await;
 
         // Unowned lookalikes and unrelated files.
@@ -614,7 +700,7 @@ mod tests {
         write(&foreign.join("a.txt"), "other").await;
         write(
             &root.join(RECORDS_DIR).join(&foreign_id),
-            &record_json(&other_root, &foreign_id),
+            &record_json(&other_root, &foreign_id, None),
         )
         .await;
         let mismatched_id = Uuid::new_v4().to_string();
@@ -622,7 +708,7 @@ mod tests {
         write(&mismatched.join("a.txt"), "other").await;
         write(
             &root.join(RECORDS_DIR).join(&mismatched_id),
-            &record_json(&storage.id, &Uuid::new_v4().to_string()),
+            &record_json(&storage.id, &Uuid::new_v4().to_string(), None),
         )
         .await;
         let zip = root.join(format!(".download-{}.zip", Uuid::new_v4()));
@@ -667,8 +753,11 @@ mod tests {
         // New upload with the same filename: the payload cannot clobber the record.
         let new_id = Uuid::new_v4().to_string();
         let dir = storage.create_transfer_dir(&new_id).await.unwrap();
+        storage
+            .register_payload(&dir, ".drop-den-transfer")
+            .await
+            .unwrap();
         write(&dir.join(".drop-den-transfer"), "overwritten").await;
-        write(&dir.join(".drop-den-storage"), "overwritten").await;
         assert!(storage.remove_transfer_dir(&dir).await);
         assert!(!exists(&dir).await);
         assert!(!exists(&root.join(RECORDS_DIR).join(&new_id)).await);
@@ -683,7 +772,7 @@ mod tests {
         write(&root.join(&id).join("a.txt"), "data").await;
         let inventory = inventory_of(&root, &id);
         // A crash after records were written but before the marker.
-        write_record(&root, &Uuid::new_v4().to_string(), &id)
+        write_record(&root, &Uuid::new_v4().to_string(), &id, Some("a.txt"))
             .await
             .unwrap();
         assert!(!exists(&root.join(ROOT_MARKER)).await);
@@ -721,7 +810,7 @@ mod tests {
             .into_owned();
         write(
             &wrong_root,
-            &record_json(&Uuid::new_v4().to_string(), &wrong_id),
+            &record_json(&Uuid::new_v4().to_string(), &wrong_id, None),
         )
         .await;
         let garbage = root.join(RECORDS_DIR).join(Uuid::new_v4().to_string());
@@ -732,6 +821,104 @@ mod tests {
         assert!(exists(&notes).await);
         assert!(exists(&wrong_root).await);
         assert!(exists(&garbage).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_deletes_only_the_payload_and_keeps_everything_else() {
+        let root = temp_root();
+        let storage = StorageRoot::for_tests(&root).await;
+        let id = Uuid::new_v4().to_string();
+        let dir = storage.create_transfer_dir(&id).await.unwrap();
+        storage.register_payload(&dir, "a.txt").await.unwrap();
+        write(&dir.join("a.txt"), "payload").await;
+        write(&dir.join("keep.txt"), "mine").await;
+        write(&dir.join("nested").join("deep.txt"), "mine").await;
+
+        assert!(!storage.remove_transfer_dir(&dir).await);
+        assert!(!exists(&dir.join("a.txt")).await);
+        assert!(exists(&dir.join("keep.txt")).await);
+        assert!(exists(&dir.join("nested").join("deep.txt")).await);
+        // The directory stays owned, and reconciliation preserves it as well.
+        let report = storage.reconcile(&HashMap::new()).await;
+        assert_eq!(report.removed, 0);
+        assert_eq!(report.preserved_unknown, 1);
+        assert!(exists(&dir.join("keep.txt")).await);
+        assert!(exists(&dir.join("nested").join("deep.txt")).await);
+
+        // Once the extras are gone the directory can be removed normally.
+        tokio::fs::remove_file(dir.join("keep.txt")).await.unwrap();
+        tokio::fs::remove_dir_all(dir.join("nested")).await.unwrap();
+        assert!(storage.remove_transfer_dir(&dir).await);
+        assert!(!exists(&dir).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_transfer_with_missing_payload_keeps_unrelated_files_through_startup() {
+        let root = temp_root();
+        let id = Uuid::new_v4().to_string();
+        write(&root.join(&id).join("keep.txt"), "mine").await;
+        // The database row names a.txt, which no longer exists; loading drops the row.
+        let inventory = inventory_of(&root, &id);
+        let storage = StorageRoot::open(&root, &[], &inventory).await.unwrap();
+        let report = storage.reconcile(&HashMap::new()).await;
+        assert_eq!(report.removed, 0);
+        assert!(exists(&root.join(&id).join("keep.txt")).await);
+        // And again on the next start.
+        let storage = StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap();
+        storage.reconcile(&HashMap::new()).await;
+        assert!(exists(&root.join(&id).join("keep.txt")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shipped_gitkeep_is_preserved_and_ignored_at_first_start_and_restart() {
+        let root = temp_root();
+        write(&root.join(".gitkeep"), "").await;
+        let storage = StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap();
+        assert!(exists(&root.join(ROOT_MARKER)).await);
+        assert!(exists(&root.join(".gitkeep")).await);
+        let report = storage.reconcile(&HashMap::new()).await;
+        assert_eq!(report, ReconcileReport::default());
+        StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .unwrap();
+        assert!(exists(&root.join(".gitkeep")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gitkeep_does_not_excuse_other_or_unusual_entries() {
+        // An unrelated file beside the placeholder is still refused.
+        let root = temp_root();
+        write(&root.join(".gitkeep"), "").await;
+        write(&root.join("notes.txt"), "mine").await;
+        assert!(StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .is_err());
+        assert!(!exists(&root.join(ROOT_MARKER)).await);
+        assert!(exists(&root.join(".gitkeep")).await);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+
+        // A `.gitkeep` with content, or a directory of that name, is not the placeholder.
+        let root = temp_root();
+        write(&root.join(".gitkeep"), "content").await;
+        assert!(StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .is_err());
+        tokio::fs::remove_dir_all(&root).await.unwrap();
+        let root = temp_root();
+        tokio::fs::create_dir_all(root.join(".gitkeep"))
+            .await
+            .unwrap();
+        assert!(StorageRoot::open(&root, &[], &HashMap::new())
+            .await
+            .is_err());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
@@ -787,7 +974,9 @@ mod tests {
         for path in [&unowned, &outside, &nested, &owned] {
             assert!(exists(path).await, "{path:?} must survive");
         }
-        assert!(storage.remove_transfer_dir(&owned).await);
+        // No payload was registered, and the directory is not empty, so it is kept.
+        assert!(!storage.remove_transfer_dir(&owned).await);
+        assert!(exists(&nested.join("a.txt")).await);
         tokio::fs::remove_dir_all(base).await.unwrap();
     }
 }

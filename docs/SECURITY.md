@@ -40,7 +40,11 @@ created:
   beside transfer directories, never inside them, so a client-chosen filename
   cannot collide with one. Legacy adoption uses the database's full transfer
   list, read before expired or missing rows are pruned, and never touches
-  payload files. Startup reconciliation and every regular removal (expiry,
+  payload files. The record also names the one payload file stored in that
+  directory. Removal deletes only that file, then removes the directory only if
+  it is empty; any other file or nested directory is preserved. An empty
+  `.gitkeep`, as shipped in the repository's default `storage/transfers`, is
+  ignored during adoption and never touched. Startup reconciliation and every regular removal (expiry,
   delete, device removal) delete only a direct, non-symlink child with a
   matching record. A UUID-looking directory, a `.download-*.zip` file or any
   other entry without that record is preserved, and startup logs how many

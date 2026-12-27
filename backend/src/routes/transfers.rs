@@ -136,6 +136,11 @@ async fn save_multipart_transfer(
                 let filename = safe_filename(field.file_name().unwrap_or("upload.bin"));
                 let mime_type =
                     safe_mime_type(field.content_type().unwrap_or("application/octet-stream"))?;
+                state
+                    .storage
+                    .register_payload(transfer_dir, &filename)
+                    .await
+                    .map_err(storage_error_status)?;
                 let file_path = transfer_dir.join(&filename);
                 let mut file = File::create(&file_path)
                     .await
@@ -283,6 +288,14 @@ pub async fn upload_local_paths(
             .create_transfer_dir(&transfer_id)
             .await
             .map_err(storage_error_status)?;
+        if let Err(error) = state
+            .storage
+            .register_payload(&transfer_dir, &filename)
+            .await
+        {
+            state.storage.remove_transfer_dir(&transfer_dir).await;
+            return Err(storage_error_status(error));
+        }
         let file_path = transfer_dir.join(&filename);
         if let Err(error) = fs::copy(&source_path, &file_path).await {
             state.storage.remove_transfer_dir(&transfer_dir).await;

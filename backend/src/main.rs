@@ -520,6 +520,11 @@ mod tests {
         payload: &[u8],
     ) -> Transfer {
         let transfer_dir = test.state.storage.create_transfer_dir(id).await.unwrap();
+        test.state
+            .storage
+            .register_payload(&transfer_dir, "private.txt")
+            .await
+            .unwrap();
         let stored_path = transfer_dir.join("private.txt");
         tokio::fs::write(&stored_path, payload).await.unwrap();
         let transfer = Transfer {
@@ -1306,6 +1311,11 @@ mod tests {
             .state
             .storage
             .create_transfer_dir("00000000-0000-4000-8000-000000000003")
+            .await
+            .unwrap();
+        test.state
+            .storage
+            .register_payload(&transfer_dir, "private.txt")
             .await
             .unwrap();
         let stored_path = transfer_dir.join("private.txt");
